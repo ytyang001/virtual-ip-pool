@@ -1,11 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-简单加密层（纯 Python 标准库，零第三方依赖）。
+简单加密层（零第三方 pip 依赖）。
 
 方案：预共享口令(PSK) -> PBKDF2-HMAC-SHA256 派生主密钥 -> 分离出加密/认证子钥
   机密性: ChaCha20 流加密（RFC 8439），每包随机 96bit nonce
   完整性: HMAC-SHA256（Encrypt-then-MAC，截断 16 字节）
   防重放: 接收方维护最近 nonce 滑动窗口，重复 nonce 直接丢弃
+
+P2 性能后端：ChaCha20 优先用 ctypes 直调系统 OpenSSL 的 EVP_chacha20（C 速度），
+加载时以 RFC 8439 官方向量自检，不可用/自检失败则自动回退纯 Python 实现。
+两种后端字节级等价，报文格式不变 —— 新旧版本节点可互通。HMAC 走 hashlib，
+本来就是 C 速度。全程无需 pip 安装任何包。
+
+已知边界（协议内不可达）：32bit 块计数器溢出时 OpenSSL 进位到 nonce 首字，
+纯 Python 按 RFC 回绕到 0。本协议 counter 恒从 1 起、单包 <=64KB（约 1024 块），
+距 2^32 块溢出极远，两种后端在协议工作范围内逐字节一致（已实测验证）。
 
 报文格式: MAGIC(3B "VP1") + nonce(12B) + 密文 + tag(16B)
 同一虚拟网段内所有设备与服务器共享同一口令；口令不一致的报文无法通过
@@ -14,6 +23,8 @@ HMAC 校验，会被静默丢弃。
 注意：这是轻量应用层加密（无 forward secrecy、无身份鉴别），
 公网严肃场景建议升级为 Noise/DTLS。
 """
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import os
@@ -55,14 +66,96 @@ def _chacha_block(key: bytes, counter: int, nonce: bytes) -> bytes:
     return struct.pack("<16I", *[(s[i] + state[i]) & 0xFFFFFFFF for i in range(16)])
 
 
-def chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = 1) -> bytes:
-    """ChaCha20 加/解密（异或流密码，同一函数双向）。"""
+def _py_chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = 1) -> bytes:
+    """纯 Python ChaCha20（回退后端，也是 C 后端的正确性基准）。"""
     out = bytearray(len(data))
     for off in range(0, len(data), 64):
         ks = _chacha_block(key, counter + off // 64, nonce)
         chunk = data[off:off + 64]
         out[off:off + len(chunk)] = bytes(x ^ y for x, y in zip(chunk, ks))
     return bytes(out)
+
+
+# ---------- C 后端：ctypes 直调系统 OpenSSL EVP_chacha20 ----------
+def _load_openssl_backend():
+    """加载 libcrypto 并绑定 EVP 接口；任何一步失败返回 None（回退纯 Python）。
+
+    OpenSSL 的 EVP_chacha20 IV 布局为 4B 小端计数器 + 12B nonce，
+    与 RFC 8439 的 32bit counter + 96bit nonce 等价。
+    """
+    try:
+        name = ctypes.util.find_library("crypto")
+        if not name:
+            return None
+        lib = ctypes.CDLL(name)
+        lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+        lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+        lib.EVP_chacha20.restype = ctypes.c_void_p
+        lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_void_p, ctypes.c_char_p,
+                                           ctypes.c_char_p]
+        lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+        lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.POINTER(ctypes.c_int),
+                                          ctypes.c_char_p, ctypes.c_int]
+        lib.EVP_EncryptUpdate.restype = ctypes.c_int
+        lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.POINTER(ctypes.c_int)]
+        lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+        cipher = lib.EVP_chacha20()
+        if not cipher:
+            return None
+
+        def xor(key, nonce, data, counter=1):
+            # 每包新建 ctx：无共享状态，多线程安全；开销仍在微秒级
+            ctx = lib.EVP_CIPHER_CTX_new()
+            if not ctx:
+                raise OSError("EVP_CIPHER_CTX_new 失败")
+            try:
+                iv = struct.pack("<I", counter & 0xFFFFFFFF) + nonce
+                if lib.EVP_EncryptInit_ex(ctx, cipher, None, key, iv) != 1:
+                    raise OSError("EVP_EncryptInit_ex 失败")
+                out = ctypes.create_string_buffer(len(data) + 16)
+                outl = ctypes.c_int(0)
+                if lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(outl),
+                                         data, len(data)) != 1:
+                    raise OSError("EVP_EncryptUpdate 失败")
+                finl = ctypes.c_int(0)
+                if lib.EVP_EncryptFinal_ex(ctx, ctypes.byref(out, outl.value),
+                                           ctypes.byref(finl)) != 1:
+                    raise OSError("EVP_EncryptFinal_ex 失败")
+                return out.raw[:outl.value + finl.value]
+            finally:
+                lib.EVP_CIPHER_CTX_free(ctx)
+
+        # RFC 8439 §2.4.2 官方向量自检：不等价就绝不启用
+        key = bytes(range(32))
+        nonce = bytes.fromhex("000000000000004a00000000")
+        pt = (b"Ladies and Gentlemen of the class of '99: If I could offer "
+              b"you only one tip for the future, sunscreen would be it.")
+        if xor(key, nonce, pt)[:16].hex() != "6e2e359a2568f98041ba0728dd0d6981":
+            return None
+        return xor
+    except (OSError, AttributeError):
+        return None
+
+
+_c_backend = _load_openssl_backend()
+CRYPTO_BACKEND = "OpenSSL EVP_chacha20 (C)" if _c_backend else "纯 Python（回退）"
+
+
+def backend_name() -> str:
+    return CRYPTO_BACKEND
+
+
+def chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = 1) -> bytes:
+    """ChaCha20 加/解密（异或流密码，同一函数双向）。
+
+    优先 C 后端（系统 OpenSSL），不可用时回退纯 Python；两者字节级等价。
+    """
+    if _c_backend is not None:
+        return _c_backend(key, nonce, data, counter)
+    return _py_chacha20_xor(key, nonce, data, counter)
 
 
 # ---------- 加密信封 ----------

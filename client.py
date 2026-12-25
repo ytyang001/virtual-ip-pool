@@ -23,7 +23,7 @@ import uuid
 
 from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, encode, decode,
                       addr_str, parse_addr)
-from crypto import Cipher
+from crypto import Cipher, backend_name
 
 
 def local_endpoints(port):
@@ -303,7 +303,7 @@ def main():
     node = Node(parse_addr(args.server), args.name, args.port, cipher=cipher)
     node.register()
     if cipher:
-        print("加密已开启 (ChaCha20 + HMAC-SHA256)")
+        print(f"加密已开启 (ChaCha20 + HMAC-SHA256, {backend_name()})")
     print("命令: peers | punch <虚拟IP(v4/v6均可)> | send <虚拟IP> <文本> | inbox | quit")
     try:
         while True:

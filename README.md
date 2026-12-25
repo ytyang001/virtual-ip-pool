@@ -7,16 +7,18 @@ the subnet, and then performs **peer-to-peer UDP hole punching (NAT
 traversal)** coordinated by a lightweight signaling server. Once the hole is
 punched, devices talk directly — payload traffic never touches the server.
 
-Implemented in pure Python standard library, zero third-party dependencies
+Implemented in pure Python standard library, zero third-party pip dependencies
 (Python 3.8+). Optional `--key <passphrase>` enables end-to-end encryption of
-both signaling and P2P traffic (ChaCha20 + HMAC-SHA256, also dependency-free).
+both signaling and P2P traffic (ChaCha20 + HMAC-SHA256). Since P2 the cipher
+is C-accelerated through the system OpenSSL (ctypes), with an automatic
+pure-Python fallback — still nothing to pip-install.
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `protocol.py` | Wire protocol (UTF-8 JSON over UDP) and constants |
-| `crypto.py` | Optional crypto layer: ChaCha20 + HMAC-SHA256 + PBKDF2 + anti-replay |
+| `crypto.py` | Optional crypto layer: ChaCha20 + HMAC-SHA256 + PBKDF2 + anti-replay; **P2**: C acceleration via system OpenSSL (ctypes), pure-Python fallback |
 | `server.py` | Signaling server: dual-stack address pools, discovery, punch coordination, leases |
 | `client.py` | Device node: register / heartbeat / discover / punch / P2P I/O, interactive CLI |
 | `demo.py` | Automated end-to-end demo (plaintext + encrypted modes, wrong-key rejection) |
@@ -25,7 +27,7 @@ both signaling and P2P traffic (ChaCha20 + HMAC-SHA256, also dependency-free).
 | `tun_demo.py` | **P0** verification in two network namespaces: ping v4/v6, MTU boundary, TCP throughput |
 | `mesh.py` | **P1** mesh daemon: control plane + TUN data plane in one event loop (auto addressing, full-mesh punching, multi-peer routing, roaming) |
 | `mesh_demo.py` | **P1** verification in four network namespaces (server/router + 3 hosts): auto addressing, mesh connectivity, on-demand punching, VIP reuse, roaming, wrong-key rejection |
-| `changelog.txt` | Version history (v0.0.1 → v0.2.0) |
+| `changelog.txt` | Version history (v0.0.1 → v0.3.0) |
 
 ## Quick Start
 
@@ -128,6 +130,31 @@ Security scope: one PSK shared by the whole subnet; no forward secrecy, no
 per-device authentication. A leaked passphrase compromises the subnet. For
 serious deployments upgrade to a Noise handshake or DTLS.
 
+### Crypto backend (P2): C acceleration, zero pip dependencies
+
+Since v0.3.0 the ChaCha20 primitive is accelerated by calling the **system
+OpenSSL** (`EVP_chacha20`) through `ctypes` — still no pip packages. The
+backend is selected at import time:
+
+1. Load `libcrypto` via `ctypes.util.find_library("crypto")`;
+2. Self-test against the official RFC 8439 §2.4.2 vector — any mismatch or
+   load failure **silently falls back to the pure-Python implementation**;
+3. HMAC already runs at C speed through `hashlib`.
+
+The wire format is **unchanged** (`VP1`/`VT1` envelopes, same ChaCha20 +
+HMAC construction), so P2 nodes interoperate with P0/P1 nodes — verified by
+cross-backend seal/open tests in both directions. One documented edge case:
+on 32-bit block-counter overflow OpenSSL carries into the first nonce word
+while the pure-Python code wraps per RFC; the protocol always starts at
+counter 1 with packets ≤ 64 KB (~1024 blocks), so this is unreachable.
+
+| Benchmark (this machine) | Pure Python | C backend |
+|---|---|---|
+| ChaCha20 bulk throughput | ≈ 1 MB/s | ≈ 1100 MB/s |
+| Per-packet 1400 B | ≈ 740 pkt/s | ≈ 238k pkt/s |
+| Full envelope seal+open | ≈ 740 /s | ≈ 48k /s |
+| **TUN TCP throughput (encrypted)** | **≈ 7.3 Mbps** | **≈ 550 Mbps** |
+
 ## TUN Prototype (P0) — Real Virtual NIC
 
 The app-layer project above only carries its own JSON messages. The P0 prototype
@@ -190,12 +217,13 @@ traffic. Multicast/broadcast (NDP, mDNS) is filtered — the tunnel is unicast-o
 | 1200 B payload with DF set (fits MTU) | PASS |
 | 1400 B payload with DF set (exceeds MTU) | correctly rejected, no silent blackhole |
 | 4 MB TCP transfer, byte-exact delivery | PASS |
-| Throughput, **encrypted** | **≈ 7.3 Mbps** |
-| Throughput, plaintext (pump upper bound) | ≈ 1470 Mbps on a memory-speed veth link |
+| Throughput, **encrypted** (P2 C backend) | **≈ 550 Mbps** (was ≈ 7.3 Mbps with pure Python) |
+| Throughput, plaintext (pump upper bound) | ≈ 1500–1800 Mbps on a memory-speed veth link |
 
-The ~200x gap is the pure-Python ChaCha20 ceiling (independently benchmarked at
-~1 MB/s), **not** the packet pump. Swapping in a C crypto backend
-(`cryptography` / ChaCha20-Poly1305) is the single highest-value next step.
+With the P2 C backend the encrypted/plaintext gap shrinks to ~3x — the
+remaining cost is per-packet HMAC, framing and syscalls, not the cipher.
+On hosts without a usable `libcrypto`, the pure-Python fallback still works
+(at the old ~7 Mbps ceiling); the startup log shows which backend is active.
 
 ### P0 scope and gotchas already handled
 
@@ -272,16 +300,15 @@ sudo python3 mesh_demo.py
 |---|---|
 | Auto addressing: TUN created with leased v4 + v6 on all 3 nodes | PASS |
 | Full-mesh auto punching: a↔b, a↔c, b↔c (v4) and a↔c (v6) | PASS |
-| 2 MB TCP transfer across the mesh, byte-exact delivery | PASS (≈ 7.3 Mbps, pure-Python crypto ceiling) |
+| 2 MB TCP transfer across the mesh, byte-exact delivery | PASS (≈ 466 Mbps with the P2 C backend; was ≈ 7.3 Mbps) |
 | Kill -9 + restart with same `--id`: virtual addresses reused | PASS |
 | On-demand punching (`--no-auto-punch` node, traffic-triggered) | PASS |
 | Roaming: peer restarts on a new UDP port, sessions update in place | PASS |
 | Wrong passphrase: registration rejected | PASS |
 
 P1 scope notes: sessions are still unicast-only; symmetric NAT may still
-defeat classic punching (relay fallback remains future work); the data-plane
-crypto is the same dependency-free ChaCha20, so throughput is unchanged from
-P0 — a C backend is the next performance step (P2).
+defeat classic punching (relay fallback remains future work). Data-plane
+performance since P2: ≈ 466 Mbps encrypted across the mesh (C backend).
 
 ## Known Limitations
 

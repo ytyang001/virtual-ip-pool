@@ -6,7 +6,7 @@ P0 端到端验证（需 root）：用两个 network namespace + veth 对模拟�
   2) 虚拟 IPv6 互通（ping6）
   3) MTU 边界：1200B 载荷可通，超 MTU 大包被正确拒绝
   4) TCP 吞吐：真实 socket 流量穿越隧道（自研探针，无需 iperf3）
-分别在「加密」与「明文」两种模式下跑，量化纯 Python 加密的代价。
+分别在「加密」与「明文」两种模式下跑，量化加密的代价（P2 起为 C 后端）。
 
 运行: sudo python3 tun_demo.py
 """
@@ -14,6 +14,8 @@ import os
 import subprocess
 import sys
 import time
+
+from crypto import backend_name
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NS_A, NS_B = "vpa", "vpb"
@@ -174,7 +176,7 @@ def main():
         enc = run_suite("p0-secret")
         raw = run_suite(None)
         print(f"== 结论：加密 {enc:.2f} Mbps vs 明文 {raw:.2f} Mbps，"
-              f"纯 Python 加密开销约 {raw/enc:.1f}x ==")
+              f"加密开销约 {raw/enc:.1f}x（后端: {backend_name()}）==")
         print("== P0 全部通过：TUN 虚拟网卡 / 双栈互通 / MTU 边界 / TCP 穿越隧道 ==")
     finally:
         teardown()

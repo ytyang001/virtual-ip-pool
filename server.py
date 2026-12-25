@@ -25,7 +25,7 @@ import time
 
 from protocol import (DEFAULT_POOL, DEFAULT_POOL6, DEFAULT_PORT, LEASE_SECONDS,
                       encode, decode, addr_str)
-from crypto import Cipher
+from crypto import Cipher, backend_name
 
 
 class AddressPool:
@@ -267,7 +267,7 @@ def main():
     print(f"[server] 监听 {args.host}:{args.port}  "
           f"v4 网段 {args.pool} (网关 {srv.pool.gateway})  "
           f"v6 网段 {args.pool6} (网关 {srv.pool6.gateway})  租约 {args.lease}s  "
-          f"加密 {'开启(ChaCha20+HMAC)' if cipher else '关闭'}", flush=True)
+          f"加密 {f'开启(ChaCha20+HMAC, {backend_name()})' if cipher else '关闭'}", flush=True)
     try:
         while True:
             time.sleep(1)

@@ -30,7 +30,7 @@ import time
 import uuid
 
 import tun
-from crypto import Cipher
+from crypto import Cipher, backend_name
 from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, encode, decode,
                       addr_str, parse_addr)
 from tunnel import DATA, KEEPALIVE, MAGIC_ENC, MAGIC_RAW, Tunnel
@@ -441,7 +441,7 @@ class MeshNode:
         self._register()
         reg_deadline = time.time() + REGISTER_TIMEOUT + 1
         self.log(f"启动: 服务器 {addr_str(self.server_addr)}  本地 UDP {self.port}  "
-                 f"加密 {'ChaCha20+HMAC' if self.cipher else '关闭'}  "
+                 f"加密 {f'ChaCha20+HMAC ({backend_name()})' if self.cipher else '关闭'}  "
                  f"自动打洞 {'开' if self.auto_punch else '关'}")
         try:
             while self.running:

@@ -26,7 +26,7 @@ import socket
 import time
 
 import tun
-from crypto import Cipher
+from crypto import Cipher, backend_name
 from protocol import parse_addr, addr_str
 
 DATA, KEEPALIVE = 1, 2
@@ -155,7 +155,7 @@ class Tunnel:
         sel.register(self.sock, selectors.EVENT_READ, "udp")
         self.log(f"启动: 虚拟地址 {self.vip4 or '-'} / {self.vip6 or '-'}  MTU {self.mtu}  "
                  f"本地 UDP {self.port}  对端 {addr_str(self.peer)}  "
-                 f"加密 {'ChaCha20+HMAC' if self.cipher else '关闭'}")
+                 f"加密 {f'ChaCha20+HMAC ({backend_name()})' if self.cipher else '关闭'}")
         try:
             while self.running:
                 for key, _ in sel.select(timeout=0.5):
