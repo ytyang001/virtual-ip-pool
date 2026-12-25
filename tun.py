@@ -111,3 +111,15 @@ def dst_of(packet: bytes):
     if ver == 6 and len(packet) >= 40:
         return 6, packet[24:40]
     return None
+
+
+def src_of(packet: bytes):
+    """从裸 IP 包解析源地址（P1 数据面用于识别对端/漫游判定）。"""
+    if not packet:
+        return None
+    ver = packet[0] >> 4
+    if ver == 4 and len(packet) >= 20:
+        return 4, packet[12:16]
+    if ver == 6 and len(packet) >= 40:
+        return 6, packet[8:24]
+    return None

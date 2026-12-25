@@ -11,7 +11,10 @@
 
 服务端下发:
   *_ok / *_err 请求应答（携带原 req 字段）
-  punch_cmd    打洞指令，双方同时收到    {peer: {vip, name, public, locals}}
+  punch_cmd    打洞指令，双方同时收到    {peer: {vip, vip6, name, public, locals}}
+  peer_update  P1 推送：新设备注册/公网映射变化 {peer}
+  peer_left    P1 推送：设备注销/租约到期       {vip, vip6}
+  heartbeat_ok 额外携带 public（服务端观测到的公网映射，供客户端感知漫游）
 
 P2P（客户端 <-> 客户端，打洞后直连）:
   p2p_hello     打洞探测包 {from}

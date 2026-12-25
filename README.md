@@ -23,6 +23,9 @@ both signaling and P2P traffic (ChaCha20 + HMAC-SHA256, also dependency-free).
 | `tun.py` | **P0** Linux TUN device layer: `ioctl(TUNSETIFF)`, dual-stack addressing, MTU, loop-safe routes |
 | `tunnel.py` | **P0** TUN tunnel daemon: binary data plane, packet pump, keepalive, stats |
 | `tun_demo.py` | **P0** verification in two network namespaces: ping v4/v6, MTU boundary, TCP throughput |
+| `mesh.py` | **P1** mesh daemon: control plane + TUN data plane in one event loop (auto addressing, full-mesh punching, multi-peer routing, roaming) |
+| `mesh_demo.py` | **P1** verification in four network namespaces (server/router + 3 hosts): auto addressing, mesh connectivity, on-demand punching, VIP reuse, roaming, wrong-key rejection |
+| `changelog.txt` | Version history (v0.0.1 → v0.2.0) |
 
 ## Quick Start
 
@@ -197,7 +200,7 @@ The ~200x gap is the pure-Python ChaCha20 ceiling (independently benchmarked at
 ### P0 scope and gotchas already handled
 
 - Static peer (`--peer`); integrating the existing signaling / discovery /
-  hole-punching control plane is **P1**.
+  hole-punching control plane is done in **P1** (`mesh.py`, see below).
 - **Routing loop prevention**: the peer's real IP is pinned to a /32 route via
   its original egress before the tunnel comes up, so encapsulated packets can
   never be routed back into the tunnel.
@@ -210,6 +213,76 @@ The ~200x gap is the pure-Python ChaCha20 ceiling (independently benchmarked at
 - `ip netns exec` forks a child, so killing the wrapper PID leaves the daemon
   orphaned; the test script reaps by namespace PID instead.
 
+## Mesh Daemon (P1) — Control Plane + TUN Data Plane
+
+`mesh.py` wires the P0 data plane to the existing signaling server, turning
+the whole project into a self-configuring virtual LAN:
+
+1. **Auto addressing** — on `register_ok` the daemon creates the TUN device
+   and configures both leased virtual addresses, prefix routes, MTU and
+   loop-safe bypass routes automatically. No manual `ip` commands.
+2. **Discovery + full-mesh punching** — the server now pushes `peer_update`
+   (new device / endpoint change) and `peer_left` (leave / lease expiry) to
+   every other online device; the daemon also polls `list` every 15 s as a
+   fallback. With auto-punch on (default) every pair of devices punches a
+   direct channel.
+3. **Multi-peer session routing** — raw IP packets read from the TUN fd are
+   routed by destination virtual address (v4 or v6) to the matching punched
+   session; incoming frames are attributed to a peer by the *inner* source
+   address and written back into the kernel.
+4. **On-demand punching** — `--no-auto-punch` makes a node lazy: the first
+   packet toward an unpunched peer triggers a punch automatically (the first
+   packet is dropped; TCP/applications retransmit).
+5. **Roaming & reconnection** — heartbeats renew the lease and keep NAT
+   mappings alive; `heartbeat_ok` now reports the server-observed public
+   mapping so a node notices its own NAT rebind. When a peer's endpoint
+   changes, sessions are updated in place (authenticated packets from a new
+   endpoint) or re-punched via `peer_update`. With a fixed `--id`, a
+   restarted node **reuses its virtual addresses**.
+
+Same key invariant as before: signaling (JSON/`VP1`) and the binary data
+plane (`VT1`/`VT0`) share **one UDP socket**, dispatched by magic prefix in a
+single-threaded selector loop.
+
+### Run it (any number of Linux hosts, root on each)
+
+```bash
+# Signaling server (unchanged)
+python3 server.py --host 0.0.0.0 --port 9000 --key my-secret
+
+# Each host: register, auto-configure TUN, auto-punch the whole subnet
+sudo python3 mesh.py --server <SERVER_IP>:9000 --name laptop \
+    --key my-secret --id 7f3a9c01        # fixed identity -> stable virtual IPs
+
+# Then any IP traffic just works, to every other node:
+ping 25.60.0.3
+ssh  24fd:6402:8f0c::4
+```
+
+Reproduce the full P1 verification locally (4 netns: server/router + 3 hosts,
+needs root, cleans up after itself):
+
+```bash
+sudo python3 mesh_demo.py
+```
+
+### Measured results (P1, three hosts behind a router netns, MTU 1280)
+
+| Test | Result |
+|---|---|
+| Auto addressing: TUN created with leased v4 + v6 on all 3 nodes | PASS |
+| Full-mesh auto punching: a↔b, a↔c, b↔c (v4) and a↔c (v6) | PASS |
+| 2 MB TCP transfer across the mesh, byte-exact delivery | PASS (≈ 7.3 Mbps, pure-Python crypto ceiling) |
+| Kill -9 + restart with same `--id`: virtual addresses reused | PASS |
+| On-demand punching (`--no-auto-punch` node, traffic-triggered) | PASS |
+| Roaming: peer restarts on a new UDP port, sessions update in place | PASS |
+| Wrong passphrase: registration rejected | PASS |
+
+P1 scope notes: sessions are still unicast-only; symmetric NAT may still
+defeat classic punching (relay fallback remains future work); the data-plane
+crypto is the same dependency-free ChaCha20, so throughput is unchanged from
+P0 — a C backend is the next performance step (P2).
+
 ## Known Limitations
 
 - **Symmetric NAT**: mappings differ per destination, so classic hole punching
@@ -217,8 +290,9 @@ The ~200x gap is the pure-Python ChaCha20 ceiling (independently benchmarked at
   prediction or a TURN-style relay fallback.
 - **Two layers, two scopes**: the app-layer project (`client.py` / `server.py`)
   maps virtual IPs to real UDP endpoints in userspace and carries only its own
-  JSON messages. Arbitrary IP traffic requires the TUN prototype above, which
-  currently supports a single static peer on Linux.
+  JSON messages. Arbitrary IP traffic requires the TUN layer: P0 (`tunnel.py`)
+  for a single static peer, P1 (`mesh.py`) for a self-configuring multi-peer
+  mesh on Linux.
 - **Illustrative prefixes**: the defaults (`25.60.0.0/24`, `24fd:6402:8f0c::/64`)
   are syntactically valid but fall inside real, assigned public address space.
   They are fine as overlay-only identifiers; to avoid any overlap with the

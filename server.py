@@ -113,6 +113,12 @@ class Server:
         self.pool.release(cid)
         self.pool6.release(cid)
 
+    def _notify_others(self, except_cid, msg):
+        """P1：向其他所有在线设备推送事件（新成员/端点变化/离线）。"""
+        for cid, c in self.alive_clients().items():
+            if cid != except_cid:
+                self.send(c["public"], msg)
+
     # ---------- 信令处理 ----------
     def handle(self, m, addr):
         t = m.get("type")
@@ -136,6 +142,8 @@ class Server:
                     "last_seen": time.time(),
                 }
                 peers = [self.peer_info(c) for k, c in self.alive_clients().items() if k != cid]
+                self._notify_others(cid, {"type": "peer_update",
+                                          "peer": self.peer_info(self.clients[cid])})
             self.log(f"注册 {m.get('name')} -> {vip} / {vip6} (公网映射 {addr_str(addr)})")
             reply({"type": "register_ok", "vip": vip, "vip6": vip6,
                    "gateway": self.pool.gateway, "gateway6": self.pool6.gateway,
@@ -148,10 +156,17 @@ class Server:
                 if not c:
                     return reply({"type": "heartbeat_err", "error": "未注册，请重新 register"})
                 c["last_seen"] = time.time()
+                changed = addr != c["public"]
                 c["public"] = addr              # NAT 映射可能变化，以最新观测为准
                 if m.get("local_endpoints"):
                     c["locals"] = m["local_endpoints"]
-            reply({"type": "heartbeat_ok", "vip": c["vip"], "vip6": c["vip6"]})
+                if changed:                     # P1：端点漫游，通知其他设备更新/重打洞
+                    self._notify_others(cid, {"type": "peer_update",
+                                              "peer": self.peer_info(c)})
+            if changed:
+                self.log(f"{c['vip']} 公网映射变化 -> {addr_str(addr)}，已通知其他设备")
+            reply({"type": "heartbeat_ok", "vip": c["vip"], "vip6": c["vip6"],
+                   "public": addr_str(addr)})
 
         elif t == "list":
             with self.lock:
@@ -178,7 +193,10 @@ class Server:
 
         elif t == "leave":
             with self.lock:
-                if cid in self.clients:
+                c = self.clients.get(cid)
+                if c:
+                    self._notify_others(cid, {"type": "peer_left",
+                                              "vip": c["vip"], "vip6": c["vip6"]})
                     self._release(cid)
                     del self.clients[cid]
             reply({"type": "leave_ok"})
@@ -212,6 +230,9 @@ class Server:
                 for cid in expired:
                     self.log(f"租约到期，回收 {self.clients[cid]['vip']} / "
                              f"{self.clients[cid]['vip6']} ({self.clients[cid]['name']})")
+                    self._notify_others(cid, {"type": "peer_left",
+                                              "vip": self.clients[cid]["vip"],
+                                              "vip6": self.clients[cid]["vip6"]})
                     self._release(cid)
                     del self.clients[cid]
 
