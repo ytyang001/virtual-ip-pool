@@ -1,2 +1,228 @@
-# virtual-ip-pool
-A virtual ip pool with IPv4 and IPv6
+# virtual-ip-pool: Virtual Address Pool + Peer Discovery + UDP Hole Punching
+
+Devices join a **virtual dual-stack subnet** (IPv4 `25.60.0.0/24` + IPv6
+`24fd:6402:8f0c::/64` by default). On registration each device is leased a
+unique virtual IPv4 **and** IPv6 address, can discover every other device in
+the subnet, and then performs **peer-to-peer UDP hole punching (NAT
+traversal)** coordinated by a lightweight signaling server. Once the hole is
+punched, devices talk directly — payload traffic never touches the server.
+
+Implemented in pure Python standard library, zero third-party dependencies
+(Python 3.8+). Optional `--key <passphrase>` enables end-to-end encryption of
+both signaling and P2P traffic (ChaCha20 + HMAC-SHA256, also dependency-free).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `protocol.py` | Wire protocol (UTF-8 JSON over UDP) and constants |
+| `crypto.py` | Optional crypto layer: ChaCha20 + HMAC-SHA256 + PBKDF2 + anti-replay |
+| `server.py` | Signaling server: dual-stack address pools, discovery, punch coordination, leases |
+| `client.py` | Device node: register / heartbeat / discover / punch / P2P I/O, interactive CLI |
+| `demo.py` | Automated end-to-end demo (plaintext + encrypted modes, wrong-key rejection) |
+| `tun.py` | **P0** Linux TUN device layer: `ioctl(TUNSETIFF)`, dual-stack addressing, MTU, loop-safe routes |
+| `tunnel.py` | **P0** TUN tunnel daemon: binary data plane, packet pump, keepalive, stats |
+| `tun_demo.py` | **P0** verification in two network namespaces: ping v4/v6, MTU boundary, TCP throughput |
+
+## Quick Start
+
+```bash
+# One-shot verification of the whole flow (plaintext + encrypted modes,
+# spins up a server and virtual devices locally)
+python3 demo.py
+
+# Real deployment: run the signaling server (--key optional, enables encryption)
+python3 server.py --host 0.0.0.0 --port 9000 \
+    --pool 25.60.0.0/24 --pool6 24fd:6402:8f0c::/64 --key my-secret
+
+# Devices A and B join (may sit behind different NATs; key must match server)
+python3 client.py --server <SERVER_IP>:9000 --name phone  --key my-secret
+python3 client.py --server <SERVER_IP>:9000 --name laptop --key my-secret
+```
+
+Interactive commands (`punch` / `send` accept **either** the virtual IPv4 or
+IPv6 address of the target):
+
+```text
+phone(25.60.0.2)> peers                       # discover devices in the subnet
+  25.60.0.3    24fd:6402:8f0c::3    laptop    online  public 1.2.3.4:54321  -
+phone(25.60.0.2)> punch 24fd:6402:8f0c::3     # punch using the peer's virtual IPv6
+  hole punched, direct channel ready
+phone(25.60.0.2)> send 25.60.0.3 hello        # direct P2P send (bypasses server)
+  delivered (ACK received)
+```
+
+## How It Works
+
+### 1. Dual-Stack Virtual Address Pools
+- Two parallel pools: virtual IPv4 (default `25.60.0.0/24`, gateway
+  `25.60.0.1`) and virtual IPv6 (default `24fd:6402:8f0c::/64`, gateway
+  `24fd:6402:8f0c::1`). The gateway address represents the server itself.
+- Every device gets one address from each pool. A stable `client_id` lets a
+  reconnecting device **reuse its previous virtual addresses**.
+- Lazy allocation: the IPv6 `/64` is never enumerated (2^64 addresses); an
+  integer cursor hands out addresses sequentially, and released addresses go
+  to a free list for reuse. Works for any prefix size.
+- Leases: no heartbeat for 60 s (configurable) → addresses reclaimed; `leave`
+  returns them immediately.
+- Either virtual address identifies the same device: the server resolves
+  `punch` targets by IPv4 or IPv6, and clients keep a v6→v4 alias map so
+  sessions stay keyed consistently.
+
+### 2. Peer Discovery
+- The server records the source address of each heartbeat — that is the
+  device's **NAT public mapping `(ip:port)`** — plus LAN candidate endpoints
+  reported by the device itself (fallback for same-LAN direct links).
+- `list` (and the register response) returns every online device with its
+  virtual IPv4/IPv6, name, public mapping and LAN candidates.
+
+### 3. UDP Hole Punching (the core)
+Key invariant: **signaling and P2P share one UDP socket (one local port)**,
+so the public mapping observed by the server is exactly the mapping used for
+punching.
+
+```text
+   A (behind NAT-A)         Signaling Server         B (behind NAT-B)
+      |---- punch(B.vip) ------->|                       |
+      |<------ punch_cmd --------|------- punch_cmd ---->|  <- both told peer's endpoints
+      |==== p2p_hello ========> NAT-B (first packet may drop, but opens NAT-A's hole)
+      |<====================== p2p_hello ====|             <- B punches back simultaneously
+      |---- p2p_hello_ack ------>|<-------- p2p_hello_ack ---|
+      |<=========== direct channel established, bidirectional P2P ===========>|
+```
+
+- On `punch_cmd`, both sides immediately probe the peer's public mapping and
+  LAN candidates every 250 ms (up to ~6 s).
+- The first outbound probe creates a mapping on the local NAT; the peer's
+  simultaneous packets then match that mapping and get through.
+- Receiving `p2p_hello` / `p2p_hello_ack` marks the channel established; the
+  actual source address is stored as the session endpoint.
+- Heartbeats keep NAT mappings alive.
+
+### 4. Lightweight Reliability
+`p2p_data` carries a sequence id; the receiver replies `p2p_data_ack`.
+Unacknowledged data is retransmitted after 0.6 s (up to 3 attempts).
+
+### 5. Encryption (optional, `--key`)
+
+Dependency-free, implemented in `crypto.py`; the ChaCha20 implementation is
+verified against the official RFC 8439 test vectors.
+
+| Aspect | Scheme |
+|---|---|
+| Key derivation | passphrase → PBKDF2-HMAC-SHA256 (100k rounds) → separate enc/mac subkeys |
+| Confidentiality | ChaCha20 (RFC 8439), fresh random 96-bit nonce per packet |
+| Integrity | HMAC-SHA256 (Encrypt-then-MAC, truncated to 16 bytes); failures silently dropped |
+| Anti-replay | sliding window of the last 4096 nonces; duplicates dropped |
+
+Packet format: `"VP1"(3B) + nonce(12B) + ciphertext + tag(16B)`.
+When enabled, **all signaling and P2P traffic is encrypted**; devices with a
+mismatched passphrase cannot even register. Retransmissions (punch probes,
+data retries) are re-sealed with a fresh nonce each time so the anti-replay
+window never rejects legitimate retries.
+
+Security scope: one PSK shared by the whole subnet; no forward secrecy, no
+per-device authentication. A leaked passphrase compromises the subnet. For
+serious deployments upgrade to a Noise handshake or DTLS.
+
+## TUN Prototype (P0) — Real Virtual NIC
+
+The app-layer project above only carries its own JSON messages. The P0 prototype
+adds a **real Layer-3 virtual interface**, so *any* application (ping, ssh, a
+browser, any TCP/UDP socket) can use the virtual addresses.
+
+```text
+app -> kernel route (25.60.0.0/24 dev vp0) -> tun fd -> daemon
+    -> binary frame + encrypt -> UDP -> peer daemon -> decrypt -> tun fd -> peer app
+```
+
+TUN (not TAP) is used deliberately: it carries raw IP packets with no Ethernet
+header, MAC learning, ARP or broadcast emulation — a perfect match for a
+point-to-point virtual subnet.
+
+### Run it (two Linux hosts, root on both)
+
+```bash
+# Host A
+sudo python3 tunnel.py --vip 25.60.0.2/24 --vip6 24fd:6402:8f0c::2/64 \
+    --listen 51820 --peer <B_REAL_IP>:51820 --key my-secret
+
+# Host B
+sudo python3 tunnel.py --vip 25.60.0.3/24 --vip6 24fd:6402:8f0c::3/64 \
+    --listen 51820 --peer <A_REAL_IP>:51820 --key my-secret
+
+# Then any IP traffic just works:
+ping 25.60.0.3
+ssh  25.60.0.3
+```
+
+Reproduce the full verification locally (creates two netns + a veth pair,
+needs root, cleans up after itself):
+
+```bash
+sudo python3 tun_demo.py
+```
+
+### Data plane framing
+
+JSON is unusable for a packet pump (Base64 inflates ~33% and per-packet parsing
+is expensive), so the data plane is binary while the control plane stays JSON:
+
+| Mode | Layout | Overhead |
+|---|---|---|
+| Encrypted | `"VT1"` + type(1B) + nonce(12B) + ciphertext + tag(16B) | 32 B |
+| Plaintext (benchmark only) | `"VT0"` + type(1B) + raw IP packet | 4 B |
+
+`type`: 1 = DATA (IP packet), 2 = KEEPALIVE (keeps NAT mappings alive).
+The magic and type bytes are authenticated as additional data, so they cannot
+be tampered with. Anti-replay window is widened to 65536 nonces for packet-rate
+traffic. Multicast/broadcast (NDP, mDNS) is filtered — the tunnel is unicast-only.
+
+### Measured results (two netns over a veth pair, MTU 1280)
+
+| Test | Result |
+|---|---|
+| Virtual IPv4 ping `25.60.0.2 → .3` | PASS |
+| Virtual IPv6 ping `24fd:6402:8f0c::2 → ::3` | PASS |
+| 1200 B payload with DF set (fits MTU) | PASS |
+| 1400 B payload with DF set (exceeds MTU) | correctly rejected, no silent blackhole |
+| 4 MB TCP transfer, byte-exact delivery | PASS |
+| Throughput, **encrypted** | **≈ 7.3 Mbps** |
+| Throughput, plaintext (pump upper bound) | ≈ 1470 Mbps on a memory-speed veth link |
+
+The ~200x gap is the pure-Python ChaCha20 ceiling (independently benchmarked at
+~1 MB/s), **not** the packet pump. Swapping in a C crypto backend
+(`cryptography` / ChaCha20-Poly1305) is the single highest-value next step.
+
+### P0 scope and gotchas already handled
+
+- Static peer (`--peer`); integrating the existing signaling / discovery /
+  hole-punching control plane is **P1**.
+- **Routing loop prevention**: the peer's real IP is pinned to a /32 route via
+  its original egress before the tunnel comes up, so encapsulated packets can
+  never be routed back into the tunnel.
+- **MTU**: default 1280 (IPv6 minimum) leaves room for outer IP/UDP + framing;
+  TCP MSS clamping is applied best-effort.
+- **No added reliability**: TCP already retransmits; adding ACK/retry under it
+  would cause retransmission meltdown. The data plane is best-effort.
+- Requires root / `CAP_NET_ADMIN`. **Android without root cannot use
+  `/dev/net/tun`** — it needs a `VpnService` app to hand over the tun fd.
+- `ip netns exec` forks a child, so killing the wrapper PID leaves the daemon
+  orphaned; the test script reaps by namespace PID instead.
+
+## Known Limitations
+
+- **Symmetric NAT**: mappings differ per destination, so classic hole punching
+  may fail (the client reports a timeout). Production systems need port
+  prediction or a TURN-style relay fallback.
+- **Two layers, two scopes**: the app-layer project (`client.py` / `server.py`)
+  maps virtual IPs to real UDP endpoints in userspace and carries only its own
+  JSON messages. Arbitrary IP traffic requires the TUN prototype above, which
+  currently supports a single static peer on Linux.
+- **Illustrative prefixes**: the defaults (`25.60.0.0/24`, `24fd:6402:8f0c::/64`)
+  are syntactically valid but fall inside real, assigned public address space.
+  They are fine as overlay-only identifiers; to avoid any overlap with the
+  real internet, prefer RFC 1918 space (e.g. `10.99.0.0/24`) and IPv6 ULA
+  (`fd00::/8`, e.g. `fd64:28f0:c0de::/64`) via `--pool` / `--pool6`.
+- Without `--key`, signaling and payload are plaintext JSON; the encryption
+  is a simple PSK scheme (see security scope above).

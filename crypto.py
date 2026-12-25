@@ -1,0 +1,131 @@
+# -*- coding: utf-8 -*-
+"""
+简单加密层（纯 Python 标准库，零第三方依赖）。
+
+方案：预共享口令(PSK) -> PBKDF2-HMAC-SHA256 派生主密钥 -> 分离出加密/认证子钥
+  机密性: ChaCha20 流加密（RFC 8439），每包随机 96bit nonce
+  完整性: HMAC-SHA256（Encrypt-then-MAC，截断 16 字节）
+  防重放: 接收方维护最近 nonce 滑动窗口，重复 nonce 直接丢弃
+
+报文格式: MAGIC(3B "VP1") + nonce(12B) + 密文 + tag(16B)
+同一虚拟网段内所有设备与服务器共享同一口令；口令不一致的报文无法通过
+HMAC 校验，会被静默丢弃。
+
+注意：这是轻量应用层加密（无 forward secrecy、无身份鉴别），
+公网严肃场景建议升级为 Noise/DTLS。
+"""
+import hashlib
+import hmac
+import os
+import struct
+from collections import deque
+
+from protocol import encode, decode
+
+MAGIC = b"VP1"
+NONCE_LEN = 12
+TAG_LEN = 16
+_KDF_SALT = b"vaddr-pool-v1"
+_KDF_ROUNDS = 100_000
+_REPLAY_WINDOW = 4096
+
+
+# ---------- ChaCha20 (RFC 8439) ----------
+def _rotl32(v, n):
+    return ((v << n) & 0xFFFFFFFF) | (v >> (32 - n))
+
+
+def _quarter(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl32(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl32(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl32(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl32(s[b] ^ s[c], 7)
+
+
+def _chacha_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    state = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    state += list(struct.unpack("<8I", key))
+    state += [counter & 0xFFFFFFFF] + list(struct.unpack("<3I", nonce))
+    s = state[:]
+    for _ in range(10):                      # 20 轮 = 10 组双轮
+        _quarter(s, 0, 4, 8, 12); _quarter(s, 1, 5, 9, 13)
+        _quarter(s, 2, 6, 10, 14); _quarter(s, 3, 7, 11, 15)
+        _quarter(s, 0, 5, 10, 15); _quarter(s, 1, 6, 11, 12)
+        _quarter(s, 2, 7, 8, 13); _quarter(s, 3, 4, 9, 14)
+    return struct.pack("<16I", *[(s[i] + state[i]) & 0xFFFFFFFF for i in range(16)])
+
+
+def chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = 1) -> bytes:
+    """ChaCha20 加/解密（异或流密码，同一函数双向）。"""
+    out = bytearray(len(data))
+    for off in range(0, len(data), 64):
+        ks = _chacha_block(key, counter + off // 64, nonce)
+        chunk = data[off:off + 64]
+        out[off:off + len(chunk)] = bytes(x ^ y for x, y in zip(chunk, ks))
+    return bytes(out)
+
+
+# ---------- 加密信封 ----------
+class Cipher:
+    """口令派生密钥 + 封包/解封 + 防重放。seal/open 与 protocol.encode/decode 对应。"""
+
+    def __init__(self, passphrase: str, replay_window: int = _REPLAY_WINDOW):
+        master = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"),
+                                     _KDF_SALT, _KDF_ROUNDS)
+        self._enc_key = hashlib.sha256(master + b"enc").digest()
+        self._mac_key = hashlib.sha256(master + b"mac").digest()
+        self._window = replay_window
+        self._seen = set()
+        self._seen_q = deque()
+
+    def _replay_ok(self, nonce: bytes) -> bool:
+        """滑动窗口防重放：见过的 nonce 直接拒绝。"""
+        if nonce in self._seen:
+            return False
+        self._seen.add(nonce)
+        self._seen_q.append(nonce)
+        if len(self._seen_q) > self._window:
+            self._seen.discard(self._seen_q.popleft())
+        return True
+
+    def _tag(self, nonce: bytes, ct: bytes) -> bytes:
+        return hmac.new(self._mac_key, MAGIC + nonce + ct, hashlib.sha256).digest()[:TAG_LEN]
+
+    def seal(self, msg: dict) -> bytes:
+        nonce = os.urandom(NONCE_LEN)
+        ct = chacha20_xor(self._enc_key, nonce, encode(msg))
+        return MAGIC + nonce + ct + self._tag(nonce, ct)
+
+    def open(self, data: bytes):
+        """校验失败/重放/格式错误一律返回 None（静默丢弃）。"""
+        if len(data) < len(MAGIC) + NONCE_LEN + TAG_LEN or not data.startswith(MAGIC):
+            return None
+        nonce = data[len(MAGIC):len(MAGIC) + NONCE_LEN]
+        ct, tag = data[len(MAGIC) + NONCE_LEN:-TAG_LEN], data[-TAG_LEN:]
+        if not hmac.compare_digest(tag, self._tag(nonce, ct)):
+            return None
+        if not self._replay_ok(nonce):       # 防重放
+            return None
+        return decode(chacha20_xor(self._enc_key, nonce, ct))
+
+    # ---------- 裸字节信封（TUN 数据面用，不做 JSON 编码） ----------
+    def _raw_tag(self, header: bytes, nonce: bytes, ct: bytes) -> bytes:
+        return hmac.new(self._mac_key, header + nonce + ct, hashlib.sha256).digest()[:TAG_LEN]
+
+    def seal_raw(self, payload: bytes, header: bytes = b"") -> bytes:
+        """header（魔数+类型）作为附加认证数据一并参与 MAC，防篡改。"""
+        nonce = os.urandom(NONCE_LEN)
+        ct = chacha20_xor(self._enc_key, nonce, payload)
+        return header + nonce + ct + self._raw_tag(header, nonce, ct)
+
+    def open_raw(self, blob: bytes, header: bytes = b""):
+        hlen = len(header)
+        if len(blob) < hlen + NONCE_LEN + TAG_LEN or blob[:hlen] != header:
+            return None
+        nonce = blob[hlen:hlen + NONCE_LEN]
+        ct, tag = blob[hlen + NONCE_LEN:-TAG_LEN], blob[-TAG_LEN:]
+        if not hmac.compare_digest(tag, self._raw_tag(header, nonce, ct)):
+            return None
+        if not self._replay_ok(nonce):
+            return None
+        return chacha20_xor(self._enc_key, nonce, ct)
