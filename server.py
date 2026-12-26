@@ -261,7 +261,7 @@ def main():
     ap.add_argument("--key", default=None, help="预共享口令，启用加密（客户端须一致）")
     args = ap.parse_args()
 
-    cipher = Cipher(args.key) if args.key else None
+    cipher = Cipher(args.key, domain=0) if args.key else None
     srv = Server((args.host, args.port), args.pool, args.pool6, args.lease,
                  cipher=cipher).start()
     print(f"[server] 监听 {args.host}:{args.port}  "

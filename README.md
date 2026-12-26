@@ -206,7 +206,13 @@ is expensive), so the data plane is binary while the control plane stays JSON:
 `type`: 1 = DATA (IP packet), 2 = KEEPALIVE (keeps NAT mappings alive).
 The magic and type bytes are authenticated as additional data, so they cannot
 be tampered with. Anti-replay window is widened to 65536 nonces for packet-rate
-traffic. Multicast/broadcast (NDP, mDNS) is filtered — the tunnel is unicast-only.
+traffic. Control plane and data plane use **separate `Cipher` instances**
+(4096 vs 65536 nonce windows) and **disjoint nonce spaces** (first nonce byte
+fixed to `0x00` for control, `0x01` for data, remaining 88 bits random), so
+packet-rate DATA traffic can never consume control-plane replay state or reuse
+a keystream; the wire format and key derivation are unchanged, preserving
+interoperability with older nodes. Multicast/broadcast (NDP, mDNS) is filtered
+— the tunnel is unicast-only.
 
 ### Measured results (two netns over a veth pair, MTU 1280)
 

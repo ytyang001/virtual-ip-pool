@@ -299,7 +299,7 @@ def main():
     ap.add_argument("--key", default=None, help="预共享口令，须与服务器一致")
     args = ap.parse_args()
 
-    cipher = Cipher(args.key) if args.key else None
+    cipher = Cipher(args.key, domain=0) if args.key else None
     node = Node(parse_addr(args.server), args.name, args.port, cipher=cipher)
     node.register()
     if cipher:

@@ -60,8 +60,8 @@ class MeshNode:
         self.keepalive = keepalive
         self.stats_interval = stats
         self.client_id = client_id or uuid.uuid4().hex
-        self.cipher = Cipher(key) if key else None          # 信令 JSON
-        self.data_cipher = Cipher(key, replay_window=65536) if key else None
+        self.cipher = Cipher(key, domain=0) if key else None          # 控制面（信令 JSON）
+        self.data_cipher = Cipher(key, replay_window=65536, domain=1) if key else None  # 数据面
         self.magic = MAGIC_ENC if key else MAGIC_RAW
 
         self.vip = self.vip6 = None

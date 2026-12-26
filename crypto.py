@@ -162,14 +162,28 @@ def chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = 1) -> byt
 class Cipher:
     """口令派生密钥 + 封包/解封 + 防重放。seal/open 与 protocol.encode/decode 对应。"""
 
-    def __init__(self, passphrase: str, replay_window: int = _REPLAY_WINDOW):
+    def __init__(self, passphrase: str, replay_window: int = _REPLAY_WINDOW,
+                 domain: int = None):
+        """domain: nonce 首字节平面域标签（0=控制面，1=数据面）。
+
+        两平面共用同一口令派生的密钥，用 domain 固定 nonce 首字节使两侧
+        nonce 空间严格不相交，杜绝同密钥下密钥流复用；其余 11 字节仍随机
+        （88bit 随机量，生日界约 2^44 包）。不对报文格式与密钥派生做任何
+        改动，因此与不设 domain 的老版本节点完全互通。
+        """
         master = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"),
                                      _KDF_SALT, _KDF_ROUNDS)
         self._enc_key = hashlib.sha256(master + b"enc").digest()
         self._mac_key = hashlib.sha256(master + b"mac").digest()
         self._window = replay_window
+        self._domain = None if domain is None else (domain & 0xFF)
         self._seen = set()
         self._seen_q = deque()
+
+    def _new_nonce(self) -> bytes:
+        if self._domain is None:
+            return os.urandom(NONCE_LEN)
+        return bytes([self._domain]) + os.urandom(NONCE_LEN - 1)
 
     def _replay_ok(self, nonce: bytes) -> bool:
         """滑动窗口防重放：见过的 nonce 直接拒绝。"""
@@ -185,7 +199,7 @@ class Cipher:
         return hmac.new(self._mac_key, MAGIC + nonce + ct, hashlib.sha256).digest()[:TAG_LEN]
 
     def seal(self, msg: dict) -> bytes:
-        nonce = os.urandom(NONCE_LEN)
+        nonce = self._new_nonce()
         ct = chacha20_xor(self._enc_key, nonce, encode(msg))
         return MAGIC + nonce + ct + self._tag(nonce, ct)
 
@@ -207,7 +221,7 @@ class Cipher:
 
     def seal_raw(self, payload: bytes, header: bytes = b"") -> bytes:
         """header（魔数+类型）作为附加认证数据一并参与 MAC，防篡改。"""
-        nonce = os.urandom(NONCE_LEN)
+        nonce = self._new_nonce()
         ct = chacha20_xor(self._enc_key, nonce, payload)
         return header + nonce + ct + self._raw_tag(header, nonce, ct)
 

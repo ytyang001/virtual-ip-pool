@@ -42,7 +42,7 @@ class Tunnel:
         self.vip4, self.vip6, self.mtu = vip4, vip6, mtu
         self.keepalive, self.stats_interval = keepalive, stats
         self.verbose = verbose
-        self.cipher = Cipher(key, replay_window=65536) if key else None
+        self.cipher = Cipher(key, replay_window=65536, domain=1) if key else None
         self.magic = MAGIC_ENC if key else MAGIC_RAW
         self.running = False
         self.st = dict(tx=0, tx_b=0, rx=0, rx_b=0, bad_crypto=0,
