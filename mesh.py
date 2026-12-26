@@ -12,7 +12,7 @@ P1：控制面 + TUN 数据面一体化守护进程（虚拟网段 mesh 节点�
      收到来自新端点的已认证报文）自动更新会话或重打洞，连接不中断；
   6. 断线重连：--id 固定设备身份，重启复用原虚拟 IP；租约失效自动重新注册。
 
-关键设计不变：信令(JSON/VP1) 与数据面(VT1/VT0) 共用同一 UDP socket，
+关键设计不变：信令(JSON/VP1) 与数据面(VT1) 共用同一 UDP socket，
 保证服务端观测的公网映射与打洞出口一致。单线程 selector 事件循环驱动一切。
 
 用法（每台 Linux，root）:
@@ -30,10 +30,9 @@ import time
 import uuid
 
 import tun
-from crypto import Cipher, backend_name
-from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, encode, decode,
-                      addr_str, parse_addr)
-from tunnel import DATA, KEEPALIVE, MAGIC_ENC, MAGIC_RAW, Tunnel
+from crypto import Cipher, DEFAULT_KEY, backend_name
+from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr)
+from tunnel import DATA, KEEPALIVE, MAGIC, Tunnel
 
 MAX_READ = 65535
 DRAIN_BUDGET = 64
@@ -60,9 +59,9 @@ class MeshNode:
         self.keepalive = keepalive
         self.stats_interval = stats
         self.client_id = client_id or uuid.uuid4().hex
-        self.cipher = Cipher(key, domain=0) if key else None          # 控制面（信令 JSON）
-        self.data_cipher = Cipher(key, replay_window=65536, domain=1) if key else None  # 数据面
-        self.magic = MAGIC_ENC if key else MAGIC_RAW
+        self.cipher = Cipher(key, domain=0)                          # 控制面（信令 JSON）
+        self.data_cipher = Cipher(key, replay_window=65536, domain=1)  # 数据面
+        self.magic = MAGIC
 
         self.vip = self.vip6 = None
         self.network = self.network6 = None
@@ -71,6 +70,7 @@ class MeshNode:
         self._aliases = {}       # vip6 -> vip
         self._routes = {}        # 目的虚拟地址(v4/v6字符串) -> vip
         self.sessions = {}       # vip -> 已打通的 (ip, port)
+        self._addr_owner = {}    # (ip, port) -> 该端点所属的 vip（数据面反查防 IP 欺骗）
         self._punching = {}      # vip -> {eps, next, deadline}
         self._ondemand = {}      # vip -> 上次按需打洞时间
         self._pending = {}       # req -> (callback, deadline)
@@ -88,7 +88,8 @@ class MeshNode:
         self.sel = None
         self.running = False
         self.st = dict(tx=0, tx_b=0, rx=0, rx_b=0, bad_crypto=0,
-                       foreign=0, skipped=0, no_route=0, tun_err=0, ondemand=0)
+                       foreign=0, skipped=0, no_route=0, tun_err=0,
+                       ondemand=0, spoof=0)
         self._next_hb = self._next_disc = self._next_ka = self._next_stats = 0.0
 
     # ---------- 基础设施 ----------
@@ -98,7 +99,7 @@ class MeshNode:
 
     def _sendto(self, msg, addr):
         try:
-            data = self.cipher.seal(msg) if self.cipher else encode(msg)
+            data = self.cipher.seal(msg)
             self.sock.sendto(data, addr)
         except OSError:
             pass
@@ -127,7 +128,9 @@ class MeshNode:
         if p and p.get("vip6"):
             self._routes.pop(p["vip6"], None)
             self._aliases.pop(p["vip6"], None)
-        self.sessions.pop(vip, None)
+        old_addr = self.sessions.pop(vip, None)
+        if old_addr and self._addr_owner.get(old_addr) == vip:
+            del self._addr_owner[old_addr]
         self._punching.pop(vip, None)
 
     def _peer_eps(self, peer):
@@ -242,6 +245,15 @@ class MeshNode:
             return
         old = self.sessions.get(vip)
         self.sessions[vip] = addr
+        if old and old != addr and self._addr_owner.get(old) == vip:
+            del self._addr_owner[old]
+        if self._addr_owner.get(addr, vip) != vip:
+            self.log(f"警告: 端点 {addr_str(addr)} 已被 {self._addr_owner[addr]} 占用，拒绝绑定 {vip}")
+            self.sessions[vip] = old
+            if old is None:
+                del self.sessions[vip]
+            return
+        self._addr_owner[addr] = vip
         if old != addr:
             tun.pin_bypass_route(addr[0], tun.bypass_route(addr[0]))
             if old:
@@ -309,20 +321,15 @@ class MeshNode:
     # ---------- 数据面 ----------
     def _frame(self, kind, payload=b""):
         header = self.magic + bytes([kind])
-        if self.data_cipher:
-            return self.data_cipher.seal_raw(payload, header)
-        return header + payload
+        return self.data_cipher.seal_raw(payload, header)
 
     def _unframe(self, blob):
         if len(blob) < 4 or blob[:3] != self.magic:
             return None
         kind = blob[3]
-        if self.data_cipher:
-            payload = self.data_cipher.open_raw(blob, blob[:4])
-            if payload is None:
-                return None
-        else:
-            payload = blob[4:]
+        payload = self.data_cipher.open_raw(blob, blob[:4])
+        if payload is None:
+            return None
         return kind, payload
 
     def _tun_to_udp(self):
@@ -379,12 +386,12 @@ class MeshNode:
                 info = tun.src_of(payload)
                 if not info:
                     continue
-                vip = self._routes.get(ip_str(*info))
-                if not vip:
-                    self.st["foreign"] += 1
+                src_vip = self._routes.get(ip_str(*info))   # 包内源 IP 归属的虚拟地址
+                sess_vip = self._addr_owner.get(addr)       # 该 UDP 端点归属的已分配虚拟地址
+                if not src_vip or sess_vip != src_vip:
+                    # 源 IP 与会话端点不匹配：丢弃，且绝不据此更新会话（防 IP 欺骗/会话劫持）
+                    self.st["spoof"] += 1
                     continue
-                if self.sessions.get(vip) != addr:
-                    self._establish(vip, addr)   # 已认证报文来自新端点 -> 漫游
                 try:
                     os.write(self.tun_fd, payload)
                 except OSError:
@@ -392,12 +399,8 @@ class MeshNode:
                     continue
                 self.st["rx"] += 1
                 self.st["rx_b"] += len(payload)
-            elif self.cipher and blob.startswith(b"VP1"):
+            elif blob.startswith(b"VP1"):
                 m = self.cipher.open(blob)
-                if m:
-                    self._on_signal(m, addr)
-            elif not self.cipher and blob[:1] == b"{":
-                m = decode(blob)
                 if m:
                     self._on_signal(m, addr)
             else:
@@ -430,7 +433,7 @@ class MeshNode:
                      f"rx {s['rx']}包/{s['rx_b']/1e6:.2f}MB  "
                      f"会话 {len(self.sessions)}  按需打洞 {s['ondemand']}  "
                      f"丢弃[校验{s['bad_crypto']} 外来{s['foreign']} "
-                     f"组播{s['skipped']} 无路由{s['no_route']}]")
+                     f"组播{s['skipped']} 无路由{s['no_route']} 欺骗{s['spoof']}]")
             s["tx_b"] = s["rx_b"] = 0
 
     # ---------- 主循环 ----------
@@ -441,7 +444,7 @@ class MeshNode:
         self._register()
         reg_deadline = time.time() + REGISTER_TIMEOUT + 1
         self.log(f"启动: 服务器 {addr_str(self.server_addr)}  本地 UDP {self.port}  "
-                 f"加密 {f'ChaCha20+HMAC ({backend_name()})' if self.cipher else '关闭'}  "
+                 f"加密 ChaCha20+HMAC ({backend_name()})  "
                  f"自动打洞 {'开' if self.auto_punch else '关'}")
         try:
             while self.running:
@@ -488,7 +491,7 @@ def main():
     ap.add_argument("--server", default=f"127.0.0.1:{DEFAULT_PORT}", help="信令服务器 ip:port")
     ap.add_argument("--name", default=f"mesh-{uuid.uuid4().hex[:4]}")
     ap.add_argument("--listen", type=int, default=51820, help="本地 UDP 端口（信令与数据共用）")
-    ap.add_argument("--key", default=None, help="预共享口令，须与服务器一致")
+    ap.add_argument("--key", default=DEFAULT_KEY, help="预共享口令（默认内置口令，须与服务器一致）")
     ap.add_argument("--dev", default="vp%d", help="TUN 设备名，%%d 由内核编号")
     ap.add_argument("--mtu", type=int, default=1280)
     ap.add_argument("--keepalive", type=int, default=15, help="会话保活间隔秒，0 关闭")
@@ -503,6 +506,8 @@ def main():
     node = MeshNode(parse_addr(args.server), args.name, args.listen, args.key,
                     args.dev, args.mtu, args.keepalive, args.stats,
                     auto_punch=not args.no_auto_punch, client_id=args.id)
+    if args.key == DEFAULT_KEY:
+        print("[警告] 正在使用内置默认口令，公网部署请用 --key 指定私有口令", flush=True)
     signal.signal(signal.SIGINT, node.stop)
     signal.signal(signal.SIGTERM, node.stop)
     node.run()

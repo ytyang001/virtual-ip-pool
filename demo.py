@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-端到端演示：在同一进程内启动信令服务器 + 设备节点，分别在
-「明文模式」与「加密模式(ChaCha20+HMAC)」下验证：
+端到端演示：在同一进程内启动信令服务器 + 设备节点，强制加密
+（ChaCha20+HMAC，无明文模式），验证：
   1) 注册后从虚拟地址池获得唯一虚拟 IP；
   2) 设备互相发现（peers）；
   3) 服务端协调 UDP 打洞，建立点对点直连；
   4) 打洞后双向直发数据（不经服务器）；
-  5) 第三台设备随时加入并与已有设备打洞。
-加密模式额外验证：错误口令的设备无法注册（报文被静默丢弃）。
+  5) 第三台设备随时加入并与已有设备打洞；
+  6) 错误口令的设备无法注册（报文被静默丢弃）。
+分别在默认口令与自定义口令下跑一遍。
 
 运行: python3 demo.py
 """
@@ -36,9 +37,9 @@ def must(cond, msg):
 
 
 def run_suite(key=None):
-    mode = f"加密模式(key={key!r})" if key else "明文模式"
-    print(f"\n======== {mode} ========")
-    cipher = Cipher(key) if key else None
+    mode = "默认口令" if key is None else f"自定义口令(key={key!r})"
+    print(f"\n======== 加密模式 · {mode} ========")
+    cipher = Cipher(key)
     srv = Server(("127.0.0.1", 0), pool="25.60.0.0/24",
                  pool6="24fd:6402:8f0c::/64", lease=30, cipher=cipher).start()
     server_addr = ("127.0.0.1", srv.addr[1])
@@ -83,18 +84,17 @@ def run_suite(key=None):
         must(wait_until(lambda: a.inbox[-1] == (c.vip, "snapshot ready")),
              "phone 收到 camera 消息")
 
-        # 6. 加密模式：错误口令设备必须被拒绝
-        if key:
-            eve = Node(server_addr, "eve", verbose=False, cipher=Cipher("wrong-key"))
+        # 6. 错误口令设备必须被拒绝
+        eve = Node(server_addr, "eve", verbose=False, cipher=Cipher("wrong-key"))
+        try:
+            rejected = False
             try:
-                rejected = False
-                try:
-                    eve.register()
-                except RuntimeError:
-                    rejected = True
-                must(rejected, "错误口令设备注册被拒绝（密文无法通过HMAC校验）")
-            finally:
-                eve.close()
+                eve.register()
+            except RuntimeError:
+                rejected = True
+            must(rejected, "错误口令设备注册被拒绝（密文无法通过HMAC校验）")
+        finally:
+            eve.close()
 
         print(f"== {mode} 全部通过 ==")
     finally:
@@ -106,7 +106,7 @@ def run_suite(key=None):
 def main():
     run_suite(key=None)
     run_suite(key="demo-secret")
-    print("\n== 全部场景通过：地址分配 / 设备发现 / UDP打洞 / P2P直连 / 加密与密钥隔离 ==")
+    print("\n== 全部场景通过：地址分配 / 设备发现 / UDP打洞 / P2P直连 / 强制加密与密钥隔离 ==")
 
 
 if __name__ == "__main__":

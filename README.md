@@ -8,9 +8,12 @@ traversal)** coordinated by a lightweight signaling server. Once the hole is
 punched, devices talk directly — payload traffic never touches the server.
 
 Implemented in pure Python standard library, zero third-party pip dependencies
-(Python 3.8+). Optional `--key <passphrase>` enables end-to-end encryption of
-both signaling and P2P traffic (ChaCha20 + HMAC-SHA256). Since P2 the cipher
-is C-accelerated through the system OpenSSL (ctypes), with an automatic
+(Python 3.8+). **Encryption is mandatory** — there is no plaintext mode:
+signaling and P2P traffic are always protected with ChaCha20 + HMAC-SHA256.
+Running without `--key` uses the built-in default passphrase
+(`vaddr-pool-default-key`) for out-of-the-box use; pass `--key <passphrase>`
+to override it (strongly recommended on any non-local network). Since P2 the
+cipher is C-accelerated through the system OpenSSL (ctypes), with an automatic
 pure-Python fallback — still nothing to pip-install.
 
 ## Files
@@ -18,29 +21,30 @@ pure-Python fallback — still nothing to pip-install.
 | File | Purpose |
 |---|---|
 | `protocol.py` | Wire protocol (UTF-8 JSON over UDP) and constants |
-| `crypto.py` | Optional crypto layer: ChaCha20 + HMAC-SHA256 + PBKDF2 + anti-replay; **P2**: C acceleration via system OpenSSL (ctypes), pure-Python fallback |
+| `crypto.py` | Mandatory crypto layer: ChaCha20 + HMAC-SHA256 + PBKDF2 + anti-replay + nonce domain separation; **P2**: C acceleration via system OpenSSL (ctypes), pure-Python fallback |
 | `server.py` | Signaling server: dual-stack address pools, discovery, punch coordination, leases |
 | `client.py` | Device node: register / heartbeat / discover / punch / P2P I/O, interactive CLI |
-| `demo.py` | Automated end-to-end demo (plaintext + encrypted modes, wrong-key rejection) |
+| `demo.py` | Automated end-to-end demo (default/custom passphrase, wrong-key rejection) |
 | `tun.py` | **P0** Linux TUN device layer: `ioctl(TUNSETIFF)`, dual-stack addressing, MTU, loop-safe routes |
 | `tunnel.py` | **P0** TUN tunnel daemon: binary data plane, packet pump, keepalive, stats |
 | `tun_demo.py` | **P0** verification in two network namespaces: ping v4/v6, MTU boundary, TCP throughput |
 | `mesh.py` | **P1** mesh daemon: control plane + TUN data plane in one event loop (auto addressing, full-mesh punching, multi-peer routing, roaming) |
 | `mesh_demo.py` | **P1** verification in four network namespaces (server/router + 3 hosts): auto addressing, mesh connectivity, on-demand punching, VIP reuse, roaming, wrong-key rejection |
-| `changelog.txt` | Version history (v0.0.1 → v0.3.0) |
+| `changelog.txt` | Version history (v0.0.1 → v0.3.2) |
 
 ## Quick Start
 
 ```bash
-# One-shot verification of the whole flow (plaintext + encrypted modes,
-# spins up a server and virtual devices locally)
+# One-shot verification of the whole flow (spins up a server and virtual devices locally)
 python3 demo.py
 
-# Real deployment: run the signaling server (--key optional, enables encryption)
+# Quick local try: no --key needed (uses the built-in default passphrase)
+python3 server.py --host 0.0.0.0 --port 9000
+python3 client.py --server <SERVER_IP>:9000 --name phone
+
+# Real deployment: always set a private passphrase with --key (must match on all nodes)
 python3 server.py --host 0.0.0.0 --port 9000 \
     --pool 25.60.0.0/24 --pool6 24fd:6402:8f0c::/64 --key my-secret
-
-# Devices A and B join (may sit behind different NATs; key must match server)
 python3 client.py --server <SERVER_IP>:9000 --name phone  --key my-secret
 python3 client.py --server <SERVER_IP>:9000 --name laptop --key my-secret
 ```
@@ -108,23 +112,27 @@ punching.
 `p2p_data` carries a sequence id; the receiver replies `p2p_data_ack`.
 Unacknowledged data is retransmitted after 0.6 s (up to 3 attempts).
 
-### 5. Encryption (optional, `--key`)
+### 5. Encryption (mandatory)
 
 Dependency-free, implemented in `crypto.py`; the ChaCha20 implementation is
-verified against the official RFC 8439 test vectors.
+verified against the official RFC 8439 test vectors. There is **no plaintext
+mode**: all signaling and P2P traffic is always encrypted. Without `--key` the
+built-in `vaddr-pool-default-key` is used (convenient for local tests only; the
+default passphrase is public in source code, so always set `--key` on real
+deployments).
 
 | Aspect | Scheme |
 |---|---|
 | Key derivation | passphrase → PBKDF2-HMAC-SHA256 (100k rounds) → separate enc/mac subkeys |
-| Confidentiality | ChaCha20 (RFC 8439), fresh random 96-bit nonce per packet |
-| Integrity | HMAC-SHA256 (Encrypt-then-MAC, truncated to 16 bytes); failures silently dropped |
-| Anti-replay | sliding window of the last 4096 nonces; duplicates dropped |
+| Confidentiality | ChaCha20 (RFC 8439), fresh nonce per packet |
+| Integrity | HMAC-SHA256 (Encrypt-then-MAC, truncated to 16 bytes); constant-time `hmac.compare_digest`, failures silently dropped |
+| Anti-replay | sliding window of the last 4096 nonces (control plane) / 65536 (data plane); duplicates dropped |
+| Plane separation | separate `Cipher` instances and disjoint nonce spaces (first nonce byte `0x00` control, `0x01` data, 88 bits random) |
 
 Packet format: `"VP1"(3B) + nonce(12B) + ciphertext + tag(16B)`.
-When enabled, **all signaling and P2P traffic is encrypted**; devices with a
-mismatched passphrase cannot even register. Retransmissions (punch probes,
-data retries) are re-sealed with a fresh nonce each time so the anti-replay
-window never rejects legitimate retries.
+Devices with a mismatched passphrase cannot even register. Retransmissions
+(punch probes, data retries) are re-sealed with a fresh nonce each time so the
+anti-replay window never rejects legitimate retries.
 
 Security scope: one PSK shared by the whole subnet; no forward secrecy, no
 per-device authentication. A leaked passphrase compromises the subnet. For
@@ -198,15 +206,18 @@ sudo python3 tun_demo.py
 JSON is unusable for a packet pump (Base64 inflates ~33% and per-packet parsing
 is expensive), so the data plane is binary while the control plane stays JSON:
 
-| Mode | Layout | Overhead |
-|---|---|---|
-| Encrypted | `"VT1"` + type(1B) + nonce(12B) + ciphertext + tag(16B) | 32 B |
-| Plaintext (benchmark only) | `"VT0"` + type(1B) + raw IP packet | 4 B |
+| Layout | Overhead |
+|---|---|
+| `"VT1"` + type(1B) + nonce(12B) + ciphertext + tag(16B) | 32 B |
 
 `type`: 1 = DATA (IP packet), 2 = KEEPALIVE (keeps NAT mappings alive).
 The magic and type bytes are authenticated as additional data, so they cannot
 be tampered with. Anti-replay window is widened to 65536 nonces for packet-rate
-traffic. Control plane and data plane use **separate `Cipher` instances**
+traffic. On ingress, the packet's source virtual IP is checked against the
+registered VIP bound to the UDP endpoint (`src_vip == session.assigned_vip`),
+and DATA packets never create or overwrite sessions — preventing IP spoofing
+and session hijacking; roaming is only accepted via server-coordinated
+signaling. Control plane and data plane use **separate `Cipher` instances**
 (4096 vs 65536 nonce windows) and **disjoint nonce spaces** (first nonce byte
 fixed to `0x00` for control, `0x01` for data, remaining 88 bits random), so
 packet-rate DATA traffic can never consume control-plane replay state or reuse
@@ -223,13 +234,12 @@ interoperability with older nodes. Multicast/broadcast (NDP, mDNS) is filtered
 | 1200 B payload with DF set (fits MTU) | PASS |
 | 1400 B payload with DF set (exceeds MTU) | correctly rejected, no silent blackhole |
 | 4 MB TCP transfer, byte-exact delivery | PASS |
-| Throughput, **encrypted** (P2 C backend) | **≈ 550 Mbps** (was ≈ 7.3 Mbps with pure Python) |
-| Throughput, plaintext (pump upper bound) | ≈ 1500–1800 Mbps on a memory-speed veth link |
+| Throughput, **encrypted** (P2 C backend) | **≈ 370–550 Mbps** (was ≈ 7.3 Mbps with pure Python) |
 
-With the P2 C backend the encrypted/plaintext gap shrinks to ~3x — the
-remaining cost is per-packet HMAC, framing and syscalls, not the cipher.
-On hosts without a usable `libcrypto`, the pure-Python fallback still works
-(at the old ~7 Mbps ceiling); the startup log shows which backend is active.
+With the P2 C backend the remaining cost is per-packet HMAC, framing and
+syscalls, not the cipher. On hosts without a usable `libcrypto`, the
+pure-Python fallback still works (at the old ~7 Mbps ceiling); the startup
+log shows which backend is active.
 
 ### P0 scope and gotchas already handled
 
@@ -270,12 +280,13 @@ the whole project into a self-configuring virtual LAN:
 5. **Roaming & reconnection** — heartbeats renew the lease and keep NAT
    mappings alive; `heartbeat_ok` now reports the server-observed public
    mapping so a node notices its own NAT rebind. When a peer's endpoint
-   changes, sessions are updated in place (authenticated packets from a new
-   endpoint) or re-punched via `peer_update`. With a fixed `--id`, a
+   changes, sessions are re-punched via server-coordinated `peer_update` +
+   `p2p_hello` signaling (DATA packets never create or overwrite sessions,
+   blocking IP spoofing / session hijacking). With a fixed `--id`, a
    restarted node **reuses its virtual addresses**.
 
 Same key invariant as before: signaling (JSON/`VP1`) and the binary data
-plane (`VT1`/`VT0`) share **one UDP socket**, dispatched by magic prefix in a
+plane (`VT1`) share **one UDP socket**, dispatched by magic prefix in a
 single-threaded selector loop.
 
 ### Run it (any number of Linux hosts, root on each)
@@ -331,5 +342,7 @@ performance since P2: ≈ 466 Mbps encrypted across the mesh (C backend).
   They are fine as overlay-only identifiers; to avoid any overlap with the
   real internet, prefer RFC 1918 space (e.g. `10.99.0.0/24`) and IPv6 ULA
   (`fd00::/8`, e.g. `fd64:28f0:c0de::/64`) via `--pool` / `--pool6`.
-- Without `--key`, signaling and payload are plaintext JSON; the encryption
-  is a simple PSK scheme (see security scope above).
+- **Default passphrase**: omitting `--key` uses the public built-in passphrase
+  `vaddr-pool-default-key` (encryption is still on, but anyone knowing the
+  source can join). Always set a private `--key` on real deployments; the
+  encryption is a simple PSK scheme (see security scope above).

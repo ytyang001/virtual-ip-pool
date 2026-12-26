@@ -6,9 +6,8 @@ P0：Linux TUN 隧道守护进程（静态对端配置，两台 Linux 直接对�
           收 UDP -> 校验解密 -> 写回 tun，内核交付给任意应用。
 控制平面（地址池/发现/打洞）在 P1 接入，P0 用 --peer 静态指定对端真实端点。
 
-帧格式（二进制，不用 JSON，避免 Base64 膨胀与解析开销）:
-    加密: b"VT1" + type(1B) + nonce(12B) + 密文 + tag(16B)   开销 32B
-    明文: b"VT0" + type(1B) + 裸IP包                        开销 4B
+帧格式（二进制，强制加密，不用 JSON，避免 Base64 膨胀与解析开销）:
+    b"VT1" + type(1B) + nonce(12B) + 密文 + tag(16B)   开销 32B
     type: 1=DATA(IP包)  2=KEEPALIVE(保活 NAT 映射)
 
 用法（两台机器，各自 root）:
@@ -26,11 +25,11 @@ import socket
 import time
 
 import tun
-from crypto import Cipher, backend_name
+from crypto import Cipher, DEFAULT_KEY, backend_name
 from protocol import parse_addr, addr_str
 
 DATA, KEEPALIVE = 1, 2
-MAGIC_ENC, MAGIC_RAW = b"VT1", b"VT0"
+MAGIC = b"VT1"
 MAX_READ = 65535
 DRAIN_BUDGET = 64          # 单次唤醒最多处理的包数，保证两个方向公平
 
@@ -42,8 +41,8 @@ class Tunnel:
         self.vip4, self.vip6, self.mtu = vip4, vip6, mtu
         self.keepalive, self.stats_interval = keepalive, stats
         self.verbose = verbose
-        self.cipher = Cipher(key, replay_window=65536, domain=1) if key else None
-        self.magic = MAGIC_ENC if key else MAGIC_RAW
+        self.cipher = Cipher(key, replay_window=65536, domain=1)
+        self.magic = MAGIC
         self.running = False
         self.st = dict(tx=0, tx_b=0, rx=0, rx_b=0, bad_crypto=0,
                        foreign=0, skipped=0, tun_err=0)
@@ -70,21 +69,16 @@ class Tunnel:
     # ---------- 封包 / 拆包 ----------
     def _frame(self, kind, payload=b""):
         header = self.magic + bytes([kind])
-        if self.cipher:
-            return self.cipher.seal_raw(payload, header)
-        return header + payload
+        return self.cipher.seal_raw(payload, header)
 
     def _unframe(self, blob):
         """返回 (kind, payload) 或 None。"""
         if len(blob) < 4 or blob[:3] != self.magic:
             return None
         kind = blob[3]
-        if self.cipher:
-            payload = self.cipher.open_raw(blob, blob[:4])
-            if payload is None:
-                return None
-        else:
-            payload = blob[4:]
+        payload = self.cipher.open_raw(blob, blob[:4])
+        if payload is None:
+            return None
         return kind, payload
 
     @staticmethod
@@ -155,7 +149,7 @@ class Tunnel:
         sel.register(self.sock, selectors.EVENT_READ, "udp")
         self.log(f"启动: 虚拟地址 {self.vip4 or '-'} / {self.vip6 or '-'}  MTU {self.mtu}  "
                  f"本地 UDP {self.port}  对端 {addr_str(self.peer)}  "
-                 f"加密 {f'ChaCha20+HMAC ({backend_name()})' if self.cipher else '关闭'}")
+                 f"加密 ChaCha20+HMAC ({backend_name()})")
         try:
             while self.running:
                 for key, _ in sel.select(timeout=0.5):
@@ -205,7 +199,7 @@ def main():
     ap.add_argument("--peer", required=True, help="对端真实端点 ip:port")
     ap.add_argument("--listen", type=int, default=51820, help="本地 UDP 端口")
     ap.add_argument("--mtu", type=int, default=1280)
-    ap.add_argument("--key", default=None, help="预共享口令；省略则明文（仅用于对比测试）")
+    ap.add_argument("--key", default=DEFAULT_KEY, help="预共享口令（默认内置口令，须与对端一致）")
     ap.add_argument("--name", default="vp%d", help="TUN 设备名，%%d 由内核编号")
     ap.add_argument("--keepalive", type=int, default=15, help="保活间隔秒，0 关闭")
     ap.add_argument("--stats", type=int, default=5, help="统计打印间隔秒，0 关闭")

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-简单加密层（零第三方 pip 依赖）。
+简单加密层（零第三方 pip 依赖，强制启用，无明文模式）。
 
 方案：预共享口令(PSK) -> PBKDF2-HMAC-SHA256 派生主密钥 -> 分离出加密/认证子钥
   机密性: ChaCha20 流加密（RFC 8439），每包随机 96bit nonce
@@ -34,6 +34,7 @@ from collections import deque
 from protocol import encode, decode
 
 MAGIC = b"VP1"
+DEFAULT_KEY = "vaddr-pool-default-key"   # 内置默认口令：开箱即用，公网部署务必用 --key 覆盖
 NONCE_LEN = 12
 TAG_LEN = 16
 _KDF_SALT = b"vaddr-pool-v1"
@@ -171,6 +172,8 @@ class Cipher:
         （88bit 随机量，生日界约 2^44 包）。不对报文格式与密钥派生做任何
         改动，因此与不设 domain 的老版本节点完全互通。
         """
+        if not passphrase:
+            passphrase = DEFAULT_KEY
         master = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"),
                                      _KDF_SALT, _KDF_ROUNDS)
         self._enc_key = hashlib.sha256(master + b"enc").digest()

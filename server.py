@@ -24,8 +24,8 @@ import threading
 import time
 
 from protocol import (DEFAULT_POOL, DEFAULT_POOL6, DEFAULT_PORT, LEASE_SECONDS,
-                      encode, decode, addr_str)
-from crypto import Cipher, backend_name
+                      addr_str)
+from crypto import Cipher, DEFAULT_KEY, backend_name
 
 
 class AddressPool:
@@ -76,7 +76,7 @@ class Server:
         self.pool6 = AddressPool(pool6)     # 虚拟 IPv6 池
         self.lease = lease
         self.verbose = verbose
-        self.cipher = cipher
+        self.cipher = cipher or Cipher(DEFAULT_KEY, domain=0)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(bind)
@@ -94,7 +94,7 @@ class Server:
 
     def send(self, addr, msg):
         try:
-            data = self.cipher.seal(msg) if self.cipher else encode(msg)
+            data = self.cipher.seal(msg)
             self.sock.sendto(data, addr)
         except OSError:
             pass
@@ -213,7 +213,7 @@ class Server:
                 continue
             except OSError:
                 break
-            m = self.cipher.open(data) if self.cipher else decode(data)
+            m = self.cipher.open(data)
             if m:
                 try:
                     self.handle(m, addr)
@@ -258,16 +258,18 @@ def main():
     ap.add_argument("--pool", default=DEFAULT_POOL, help="虚拟 IPv4 网段")
     ap.add_argument("--pool6", default=DEFAULT_POOL6, help="虚拟 IPv6 网段")
     ap.add_argument("--lease", type=int, default=LEASE_SECONDS, help="租约秒数")
-    ap.add_argument("--key", default=None, help="预共享口令，启用加密（客户端须一致）")
+    ap.add_argument("--key", default=DEFAULT_KEY, help="预共享口令（默认内置口令，公网部署务必更换）")
     args = ap.parse_args()
 
-    cipher = Cipher(args.key, domain=0) if args.key else None
+    cipher = Cipher(args.key, domain=0)
     srv = Server((args.host, args.port), args.pool, args.pool6, args.lease,
                  cipher=cipher).start()
     print(f"[server] 监听 {args.host}:{args.port}  "
           f"v4 网段 {args.pool} (网关 {srv.pool.gateway})  "
           f"v6 网段 {args.pool6} (网关 {srv.pool6.gateway})  租约 {args.lease}s  "
-          f"加密 {f'开启(ChaCha20+HMAC, {backend_name()})' if cipher else '关闭'}", flush=True)
+          f"加密 ChaCha20+HMAC ({backend_name()})", flush=True)
+    if args.key == DEFAULT_KEY:
+        print("[server] 警告: 正在使用内置默认口令，生产环境请用 --key 指定私有口令", flush=True)
     try:
         while True:
             time.sleep(1)

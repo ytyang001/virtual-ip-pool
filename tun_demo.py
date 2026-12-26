@@ -6,7 +6,7 @@ P0 端到端验证（需 root）：用两个 network namespace + veth 对模拟�
   2) 虚拟 IPv6 互通（ping6）
   3) MTU 边界：1200B 载荷可通，超 MTU 大包被正确拒绝
   4) TCP 吞吐：真实 socket 流量穿越隧道（自研探针，无需 iperf3）
-分别在「加密」与「明文」两种模式下跑，量化加密的代价（P2 起为 C 后端）。
+强制加密（无明文模式），分别验证默认口令与自定义口令。
 
 运行: sudo python3 tun_demo.py
 """
@@ -108,7 +108,7 @@ def start_tunnels(key):
                f"--vip {vip}/24 --vip6 {vip6}/64 --listen {PORT} "
                f"--peer {peer}:{PORT} --name vp0 --stats 0")
         if key:
-            cmd += f" --key {key}"
+            cmd += f" --key {key}"      # 省略则验证内置默认口令开箱即用
         procs.append(subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL))
     deadline = time.time() + 15
@@ -139,7 +139,7 @@ def throughput(mb=4):
 
 
 def run_suite(key):
-    mode = f"加密模式(key={key!r})" if key else "明文模式(对比基准)"
+    mode = "默认口令（不传 --key）" if key is None else f"自定义口令(key={key!r})"
     print(f"\n======== {mode} ========", flush=True)
     procs = start_tunnels(key)
     try:
@@ -173,11 +173,11 @@ def main():
         sys.exit(1)
     setup()
     try:
-        enc = run_suite("p0-secret")
-        raw = run_suite(None)
-        print(f"== 结论：加密 {enc:.2f} Mbps vs 明文 {raw:.2f} Mbps，"
-              f"加密开销约 {raw/enc:.1f}x（后端: {backend_name()}）==")
-        print("== P0 全部通过：TUN 虚拟网卡 / 双栈互通 / MTU 边界 / TCP 穿越隧道 ==")
+        enc = run_suite(None)
+        enc2 = run_suite("p0-secret")
+        print(f"== 加密吞吐: 默认口令 {enc:.2f} Mbps / 自定义口令 {enc2:.2f} Mbps"
+              f"（后端: {backend_name()}）==")
+        print("== P0 全部通过：TUN 虚拟网卡 / 双栈互通 / MTU 边界 / TCP 穿越隧道 / 强制加密 ==")
     finally:
         teardown()
 

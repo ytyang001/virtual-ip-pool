@@ -21,9 +21,8 @@ import threading
 import time
 import uuid
 
-from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, encode, decode,
-                      addr_str, parse_addr)
-from crypto import Cipher, backend_name
+from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr)
+from crypto import Cipher, DEFAULT_KEY, backend_name
 
 
 def local_endpoints(port):
@@ -52,7 +51,7 @@ class Node:
         self.server_addr = server_addr
         self.name = name
         self.verbose = verbose
-        self.cipher = cipher
+        self.cipher = cipher or Cipher(DEFAULT_KEY, domain=0)
         self.client_id = uuid.uuid4().hex
         self.vip = None                     # 虚拟 IPv4
         self.vip6 = None                    # 虚拟 IPv6
@@ -87,13 +86,13 @@ class Node:
     def _sendto(self, msg, addr):
         """统一出口：加密封包后发送（信令与 P2P 共用）。"""
         try:
-            data = self.cipher.seal(msg) if self.cipher else encode(msg)
+            data = self.cipher.seal(msg)
             self.sock.sendto(data, addr)
         except OSError:
             pass
 
     def _unpack(self, data):
-        return self.cipher.open(data) if self.cipher else decode(data)
+        return self.cipher.open(data)
 
     def _send_server(self, msg):
         self._sendto(msg, self.server_addr)
@@ -296,14 +295,15 @@ def main():
     ap.add_argument("--server", default=f"127.0.0.1:{DEFAULT_PORT}", help="信令服务器 ip:port")
     ap.add_argument("--name", default=f"dev-{uuid.uuid4().hex[:4]}")
     ap.add_argument("--port", type=int, default=0, help="本地 UDP 端口，0 为自动")
-    ap.add_argument("--key", default=None, help="预共享口令，须与服务器一致")
+    ap.add_argument("--key", default=DEFAULT_KEY, help="预共享口令（默认内置口令，须与服务器一致）")
     args = ap.parse_args()
 
-    cipher = Cipher(args.key, domain=0) if args.key else None
+    cipher = Cipher(args.key, domain=0)
     node = Node(parse_addr(args.server), args.name, args.port, cipher=cipher)
     node.register()
-    if cipher:
-        print(f"加密已开启 (ChaCha20 + HMAC-SHA256, {backend_name()})")
+    print(f"加密已开启 (ChaCha20 + HMAC-SHA256, {backend_name()})")
+    if args.key == DEFAULT_KEY:
+        print("警告: 正在使用内置默认口令，公网部署请用 --key 指定私有口令")
     print("命令: peers | punch <虚拟IP(v4/v6均可)> | send <虚拟IP> <文本> | inbox | quit")
     try:
         while True:
