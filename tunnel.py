@@ -22,7 +22,12 @@ import os
 import selectors
 import signal
 import socket
+import sys
 import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
 import tun
 from crypto import Cipher, DEFAULT_KEY, backend_name
@@ -36,7 +41,8 @@ DRAIN_BUDGET = 64          # 单次唤醒最多处理的包数，保证两个方
 
 class Tunnel:
     def __init__(self, peer, listen_port, vip4=None, vip6=None, mtu=1280,
-                 key=None, name="vp%d", keepalive=15, stats=5, verbose=True):
+                 key=None, name="vp%d", keepalive=15, stats=5, verbose=True,
+                 device=None):
         self.peer = peer
         self.vip4, self.vip6, self.mtu = vip4, vip6, mtu
         self.keepalive, self.stats_interval = keepalive, stats
@@ -47,12 +53,14 @@ class Tunnel:
         self.st = dict(tx=0, tx_b=0, rx=0, rx_b=0, bad_crypto=0,
                        foreign=0, skipped=0, tun_err=0)
 
+        # 设备读写与主机网络配置统一走 TunDevice 抽象；测试可注入 FakeTun
+        self.tun = device or tun.create_device(name)
         # 先记录对端真实 IP 的现有出口，稍后固定明细路由，避免封装包钻进隧道形成环路
-        self._bypass = tun.bypass_route(peer[0])
-        self.tun_fd, self.dev = tun.open_tun(name)
-        tun.configure(self.dev, vip4, vip6, mtu)
-        tun.pin_bypass_route(peer[0], self._bypass)
-        tun.clamp_mss(self.dev)
+        self._bypass = self.tun.bypass_route(peer[0])
+        self.dev = self.tun.open()
+        self.tun.configure(vip4, vip6, mtu)
+        self.tun.pin_bypass_route(peer[0], self._bypass)
+        self.tun.clamp_mss()
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", listen_port))
@@ -95,12 +103,7 @@ class Tunnel:
     # ---------- 两个方向 ----------
     def _tun_to_udp(self):
         for _ in range(DRAIN_BUDGET):
-            try:
-                pkt = os.read(self.tun_fd, MAX_READ)
-            except (BlockingIOError, InterruptedError):
-                return
-            except OSError:
-                return
+            pkt = self.tun.read_packet()
             if not pkt:
                 return
             if not self._is_unicast_ip(pkt):
@@ -133,9 +136,7 @@ class Tunnel:
             self._last_rx = time.time()
             if kind != DATA or not payload:
                 continue
-            try:
-                os.write(self.tun_fd, payload)
-            except OSError:
+            if not self.tun.write_packet(payload):
                 self.st["tun_err"] += 1
                 continue
             self.st["rx"] += 1
@@ -145,7 +146,7 @@ class Tunnel:
     def run(self):
         self.running = True
         sel = selectors.DefaultSelector()
-        sel.register(self.tun_fd, selectors.EVENT_READ, "tun")
+        sel.register(self.tun.waitable(), selectors.EVENT_READ, "tun")
         sel.register(self.sock, selectors.EVENT_READ, "udp")
         self.log(f"启动: 虚拟地址 {self.vip4 or '-'} / {self.vip6 or '-'}  MTU {self.mtu}  "
                  f"本地 UDP {self.port}  对端 {addr_str(self.peer)}  "
@@ -187,8 +188,8 @@ class Tunnel:
         try:
             self.sock.close()
         finally:
-            tun.cleanup(self.dev, self.vip4, self.vip6)
-            os.close(self.tun_fd)     # 非持久化 TUN，关闭即销毁
+            self.tun.cleanup()
+            self.tun.close()          # 非持久化 TUN，关闭即销毁
             self.log("已停止并清理虚拟网卡")
 
 
@@ -206,7 +207,7 @@ def main():
     args = ap.parse_args()
     if not args.vip and not args.vip6:
         ap.error("至少指定 --vip 或 --vip6 之一")
-    if os.geteuid() != 0:
+    if sys.platform.startswith("linux") and os.geteuid() != 0:
         ap.error("创建 TUN 需要 root / CAP_NET_ADMIN")
 
     t = Tunnel(parse_addr(args.peer), args.listen, args.vip, args.vip6,

@@ -25,12 +25,14 @@ pure-Python fallback — still nothing to pip-install.
 | `server.py` | Signaling server: dual-stack address pools, discovery, punch coordination, leases |
 | `client.py` | Device node: register / heartbeat / discover / punch / P2P I/O, interactive CLI |
 | `demo.py` | Automated end-to-end demo (default/custom passphrase, wrong-key rejection) |
-| `tun.py` | **P0** Linux TUN device layer: `ioctl(TUNSETIFF)`, dual-stack addressing, MTU, loop-safe routes |
+| `tun.py` | Platform-independent TUN abstraction: `TunDevice` (read/write/waitable), `NetOps` (host network config), `TunDeviceLinux` (`ioctl(TUNSETIFF)` + iproute2), `TunDeviceFake` (in-memory backend), `TunDeviceWintun` (ctypes `wintun.dll` + `WindowsNet` netsh), `create_device()` factory; legacy function API kept for compatibility |
 | `tunnel.py` | **P0** TUN tunnel daemon: binary data plane, packet pump, keepalive, stats |
 | `tun_demo.py` | **P0** verification in two network namespaces: ping v4/v6, MTU boundary, TCP throughput |
 | `mesh.py` | **P1** mesh daemon: control plane + TUN data plane in one event loop (auto addressing, full-mesh punching, multi-peer routing, roaming) |
 | `mesh_demo.py` | **P1** verification in four network namespaces (server/router + 3 hosts): auto addressing, mesh connectivity, on-demand punching, VIP reuse, roaming, wrong-key rejection |
-| `changelog.txt` | Version history (v0.0.1 → v0.3.2) |
+| `fake_demo.py` | Platform-abstraction regression (no root, no netns): `TunDeviceFake` + `FakeNet` drive two real mesh nodes — dual-stack packets, encryption, anti-spoof, command contracts |
+| `win_selftest.py` | Windows Wintun self-test: admin check, DLL symbols, adapter/session, `netsh` addressing, and ICMP echo round-trip through the TUN |
+| `changelog.txt` | Version history (v0.0.1 → v0.4.0) |
 
 ## Quick Start
 
@@ -327,8 +329,65 @@ P1 scope notes: sessions are still unicast-only; symmetric NAT may still
 defeat classic punching (relay fallback remains future work). Data-plane
 performance since P2: ≈ 466 Mbps encrypted across the mesh (C backend).
 
+## Platform Abstraction & Windows Support (Wintun)
+
+TUN-specific code used to be scattered across `tunnel.py` / `mesh.py` as raw
+`os.read` / `os.write` on a file descriptor. It is now split into two
+replaceable layers in `tun.py`, so `tunnel.py` / `mesh.py` need no platform
+branches at all:
+
+| Layer | Contract | Implementations |
+|---|---|---|
+| `TunDevice` | `open`, `waitable`, `read_packet`, `write_packet`, `close`, plus `configure` / `bypass_route` / `pin_bypass_route` / `clamp_mss` / `cleanup` / `reconfigure` | `TunDeviceLinux`, `TunDeviceFake`, `TunDeviceWintun` |
+| `NetOps` | host-level commands: addresses, MTU, routes, MSS clamp, loop-safe bypass routes | `LinuxNet` (iproute2/iptables), `FakeNet` (records commands for assertions), `WindowsNet` (netsh) |
+
+`waitable()` returns something `selectors` can register. Linux returns the TUN
+fd; `TunDeviceFake` and `TunDeviceWintun` use a loopback UDP socket plus a
+reader thread to turn "packet available" into a socket-readable event, so the
+single-threaded event loop in `mesh.py` stays platform-independent.
+
+### Running on Windows
+
+Requirements: **64-bit Python 3.11+**, **Administrator** (first
+`WintunCreateAdapter` installs the signed Wintun NDIS driver), and
+`wintun.dll` (from [wintun.net](https://www.wintun.net/), `bin/amd64/wintun.dll`)
+next to the scripts or in `PATH` / `WINTUN_DLL`.
+
+```powershell
+# Verify driver, netsh addressing and an ICMP echo round-trip through the TUN
+python win_selftest.py
+
+# Then run the mesh daemon exactly as on Linux
+python mesh.py --server <server-ip>:9000 --name win-laptop --key <passphrase>
+```
+
+`crypto.py` automatically loads Windows OpenSSL DLLs
+(`libcrypto-3-x64.dll`, `libcrypto-1_1-x64.dll`, ...), falling back to pure
+Python if unavailable. `TunDeviceWintun` reuses/cleans up a stale adapter with
+the same name after an abnormal exit.
+
+Run the in-memory regression anywhere, with no root and no network namespaces:
+
+```bash
+python3 fake_demo.py
+```
+
+It starts a real signaling server plus two real `MeshNode`s whose TUN devices
+are `TunDeviceFake`, then injects raw IPv4/IPv6 packets. It covers interface
+conformance, command-layer contracts, auto addressing, auto punching,
+byte-exact dual-stack forwarding, multicast/no-route drops, encrypted
+source-IP spoofing rejection, wrong-key rejection, and cleanup — about one
+second end to end. The netns suites (`tun_demo.py`, `mesh_demo.py`) remain
+the Linux integration tests. Both the Windows backend and the full regression
+were verified on a real Windows Server 2022 host (Wintun 0.14.1, amd64).
+
 ## Known Limitations
 
+- **Windows scope**: Wintun L3 TUN, `netsh` IPv4/IPv6 addressing, MTU, loop-safe
+  bypass routes and OpenSSL C acceleration are implemented and verified on a
+  real Windows host. TCP MSS clamping is a no-op on Windows (relies on the
+  1280-byte interface MTU and PMTU discovery); asymmetric/symmetric NAT relay
+  fallback and per-device identity authentication remain future work.
 - **Symmetric NAT**: mappings differ per destination, so classic hole punching
   may fail (the client reports a timeout). Production systems need port
   prediction or a TURN-style relay fallback.

@@ -15,9 +15,11 @@ import subprocess
 import sys
 import time
 
-from crypto import backend_name
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
+
+from crypto import backend_name
 NS_A, NS_B = "vpa", "vpb"
 REAL_A, REAL_B = "192.168.77.1", "192.168.77.2"
 V4_A, V4_B = "25.60.0.2", "25.60.0.3"

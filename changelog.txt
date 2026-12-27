@@ -1,6 +1,28 @@
 virtual-ip-pool 版本更新记录
 =============================
 
+v0.4.0  (2026-12-27)  Windows 支持：平台抽象 + Wintun 后端
+----------------------------------------------------
+新增
+- tun.py 重构为 TunDevice / NetOps 两层抽象：TunDeviceLinux（原 ioctl
+  实现原样搬迁）、TunDeviceFake（内存后端 + loopback UDP 唤醒）、
+  TunDeviceWintun（ctypes 封装 Wintun 0.14，9 个函数严格声明，
+  读线程 + WaitForSingleObject + 通知 socket）、WindowsNet（netsh 配址/
+  MTU/防环路路由）；tunnel.py / mesh.py 只依赖接口，新增 device 注入。
+- win_selftest.py：Windows 一键自检（管理员权限、DLL 符号、适配器/
+  会话、netsh、经 TUN 的 ICMP 回显双向数据面）。
+- fake_demo.py：无需 root / netns 的端到端回归，45 项断言覆盖双栈逐字节
+  穿越、加密、防欺骗、命令契约与清理，Linux 与 Windows 均可运行。
+
+变更
+- crypto.py：Windows 下显式尝试 libcrypto-3-x64.dll / libcrypto-1_1-x64.dll
+  等系统 OpenSSL DLL，C 后端自动生效。
+- 所有入口脚本增加脚本目录 sys.path 保护，兼容 Windows 嵌入版 Python。
+- TunDeviceWintun.open() 自动清理上次异常退出的同名残留适配器。
+- README 增加 Windows 使用说明；已在真实 Windows Server 2022 主机上
+  验证 Wintun 驱动、netsh、ICMP 双向、mesh.py 注册与配址、全量回归。
+
+
 v0.3.2  (2026-12-26)  数据面源虚拟 IP 绑定校验（防 IP 欺骗）
 ----------------------------------------------------
 - mesh.py：新增端点->VIP 反查表，DATA 入向校验包内源虚拟 IP 必须等于

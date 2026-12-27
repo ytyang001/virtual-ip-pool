@@ -15,6 +15,11 @@
 import sys
 import time
 
+import os
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
+
 from server import Server
 from client import Node
 from crypto import Cipher

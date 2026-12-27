@@ -16,10 +16,16 @@ NAT 上的映射才能被对端的探测包命中 —— 这是 UDP 打洞成功
   --key 须与服务器一致，开启后信令与 P2P 数据全程加密。
 """
 import argparse
+import os
 import socket
+import sys
 import threading
 import time
 import uuid
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
 from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr)
 from crypto import Cipher, DEFAULT_KEY, backend_name

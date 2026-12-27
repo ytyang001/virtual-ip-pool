@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import os
 import struct
+import sys
 from collections import deque
 
 from protocol import encode, decode
@@ -85,10 +86,23 @@ def _load_openssl_backend():
     与 RFC 8439 的 32bit counter + 96bit nonce 等价。
     """
     try:
+        candidates = []
+        if sys.platform.startswith("win"):
+            # Windows 上 find_library("crypto") 常返回 None，需显式尝试 OpenSSL DLL 名
+            candidates = ["libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll",
+                          "libcrypto-3.dll", "libcrypto-1_1.dll", "libcrypto.dll"]
         name = ctypes.util.find_library("crypto")
-        if not name:
+        if name:
+            candidates.insert(0, name)
+        lib = None
+        for cand in candidates:
+            try:
+                lib = ctypes.CDLL(cand)
+                break
+            except OSError:
+                continue
+        if lib is None:
             return None
-        lib = ctypes.CDLL(name)
         lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
         lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
         lib.EVP_chacha20.restype = ctypes.c_void_p

@@ -19,9 +19,15 @@
 """
 import argparse
 import ipaddress
+import os
 import socket
+import sys
 import threading
 import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
 from protocol import (DEFAULT_POOL, DEFAULT_POOL6, DEFAULT_PORT, LEASE_SECONDS,
                       addr_str)

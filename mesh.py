@@ -26,8 +26,13 @@ import os
 import selectors
 import signal
 import socket
+import sys
 import time
 import uuid
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
 import tun
 from crypto import Cipher, DEFAULT_KEY, backend_name
@@ -50,7 +55,7 @@ def ip_str(ver, raw):
 class MeshNode:
     def __init__(self, server_addr, name, listen_port=51820, key=None,
                  dev="vp%d", mtu=1280, keepalive=15, stats=10,
-                 auto_punch=True, client_id=None, verbose=True):
+                 auto_punch=True, client_id=None, verbose=True, device=None):
         self.server_addr = server_addr
         self.name = name
         self.verbose = verbose
@@ -82,7 +87,8 @@ class MeshNode:
         self.sock.bind(("0.0.0.0", listen_port))
         self.sock.setblocking(False)
         self.port = self.sock.getsockname()[1]
-        self.tun_fd = None
+        self.tun = None              # TunDevice 实例，注册成功后创建
+        self._device = device        # 测试注入的 FakeTun（延迟 open）
         self.dev = None
         self._dev_pattern = dev
         self.sel = None
@@ -170,25 +176,27 @@ class MeshNode:
         addr4 = f"{self.vip}/{p4}"
         addr6 = f"{self.vip6}/{p6}" if self.vip6 else None
 
-        if self.tun_fd is None:
+        if self.tun is None:
+            # 设备读写与主机网络配置统一走 TunDevice 抽象，Linux/Windows/测试后端可替换
+            self.tun = self._device or tun.create_device(self._dev_pattern)
             # 先记录真实出口（服务器 + 已知同伴），配好 TUN 后固定明细路由防环路
             bypass_ips = {self.server_addr[0]}
             for p in self.peers.values():
                 if p.get("public"):
                     bypass_ips.add(p["public"].rsplit(":", 1)[0])
-            bypass = {ip: tun.bypass_route(ip) for ip in bypass_ips}
-            self.tun_fd, self.dev = tun.open_tun(self._dev_pattern)
-            tun.configure(self.dev, addr4, addr6, self.mtu)
+            bypass = {ip: self.tun.bypass_route(ip) for ip in bypass_ips}
+            self.dev = self.tun.open()
+            self.tun.configure(addr4, addr6, self.mtu)
             for ip, info in bypass.items():
-                tun.pin_bypass_route(ip, info)
-            tun.clamp_mss(self.dev)
-            self.sel.register(self.tun_fd, selectors.EVENT_READ, "tun")
+                self.tun.pin_bypass_route(ip, info)
+            self.tun.clamp_mss()
+            self.sel.register(self.tun.waitable(), selectors.EVENT_READ, "tun")
             self.log(f"注册成功 {self.vip} / {self.vip6}，TUN {self.dev} 已自动配置 "
                      f"(MTU {self.mtu}, 本地 UDP {self.port})")
         elif (old4, old6) != (self.vip, self.vip6):
-            tun.cleanup(self.dev, f"{old4}/{p4}" if old4 else None,
-                        f"{old6}/{p6}" if old6 else None)
-            tun.configure(self.dev, addr4, addr6, self.mtu)
+            self.tun.reconfigure(f"{old4}/{p4}" if old4 else None,
+                                 f"{old6}/{p6}" if old6 else None,
+                                 addr4, addr6, self.mtu)
             self.log(f"重新注册，虚拟地址更新为 {self.vip} / {self.vip6}")
         else:
             self.log(f"重新注册成功，复用虚拟地址 {self.vip} / {self.vip6}")
@@ -255,7 +263,7 @@ class MeshNode:
             return
         self._addr_owner[addr] = vip
         if old != addr:
-            tun.pin_bypass_route(addr[0], tun.bypass_route(addr[0]))
+            self.tun.pin_bypass_route(addr[0])
             if old:
                 self.log(f"漫游: {vip} 端点 {addr_str(old)} -> {addr_str(addr)}")
             else:
@@ -334,12 +342,7 @@ class MeshNode:
 
     def _tun_to_udp(self):
         for _ in range(DRAIN_BUDGET):
-            try:
-                pkt = os.read(self.tun_fd, MAX_READ)
-            except (BlockingIOError, InterruptedError):
-                return
-            except OSError:
-                return
+            pkt = self.tun.read_packet()
             if not pkt:
                 return
             if not Tunnel._is_unicast_ip(pkt):
@@ -392,9 +395,7 @@ class MeshNode:
                     # 源 IP 与会话端点不匹配：丢弃，且绝不据此更新会话（防 IP 欺骗/会话劫持）
                     self.st["spoof"] += 1
                     continue
-                try:
-                    os.write(self.tun_fd, payload)
-                except OSError:
+                if not self.tun.write_packet(payload):
                     self.st["tun_err"] += 1
                     continue
                 self.st["rx"] += 1
@@ -477,12 +478,12 @@ class MeshNode:
         try:
             self.sock.close()
         finally:
-            if self.tun_fd is not None:
+            if self.tun is not None:
                 p4 = ipaddress.ip_network(self.network).prefixlen if self.network else 24
                 p6 = ipaddress.ip_network(self.network6).prefixlen if self.network6 else 64
-                tun.cleanup(self.dev, f"{self.vip}/{p4}" if self.vip else None,
-                            f"{self.vip6}/{p6}" if self.vip6 else None)
-                os.close(self.tun_fd)
+                self.tun.cleanup(f"{self.vip}/{p4}" if self.vip else None,
+                                 f"{self.vip6}/{p6}" if self.vip6 else None)
+                self.tun.close()
                 self.log("已注销并清理虚拟网卡")
 
 
@@ -500,7 +501,7 @@ def main():
                     help="关闭自动打洞，仅按需（有流量才打洞）与被动响应")
     ap.add_argument("--id", default=None, help="固定设备身份 hex，重启复用原虚拟 IP")
     args = ap.parse_args()
-    if os.geteuid() != 0:
+    if sys.platform.startswith("linux") and os.geteuid() != 0:
         ap.error("创建 TUN 需要 root / CAP_NET_ADMIN")
 
     node = MeshNode(parse_addr(args.server), args.name, args.listen, args.key,

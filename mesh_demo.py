@@ -20,6 +20,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 LOGDIR = os.environ.get("MESH_DEMO_LOGDIR", "/tmp/mesh-demo-logs")
 KEY = "p1-secret"
 NS_S, NS_A, NS_B, NS_C = "mns", "mna", "mnb", "mnc"
