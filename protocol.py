@@ -23,6 +23,7 @@ P2P（客户端 <-> 客户端，打洞后直连）:
   p2p_data_ack  数据确认   {from, seq}
 """
 import json
+import socket
 
 DEFAULT_POOL = "25.60.0.0/24"        # 虚拟 IPv4 网段，网关（服务端）25.60.0.1
 DEFAULT_POOL6 = "24fd:6402:8f0c::/64"  # 虚拟 IPv6 网段，网关 24fd:6402:8f0c::1
@@ -45,9 +46,23 @@ def decode(data: bytes):
 
 
 def addr_str(addr) -> str:
-    return f"{addr[0]}:{addr[1]}"
+    host = addr[0]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{host}:{addr[1]}"
 
 
 def parse_addr(s: str):
-    host, port = s.rsplit(":", 1)
+    if s.startswith("["):
+        host, port = s[1:].rsplit("]:", 1)
+    else:
+        host, port = s.rsplit(":", 1)
     return (host, int(port))
+
+
+def sock_addr(sock, addr):
+    """双栈 IPv6 socket 向 IPv4 端点发包时，转换为 ::ffff:x.x.x.x 映射地址。"""
+    host, port = addr[0], addr[1]
+    if sock.family == socket.AF_INET6 and ":" not in host and not host.startswith("::ffff:"):
+        return (f"::ffff:{host}", port)
+    return (host, port)

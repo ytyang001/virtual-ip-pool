@@ -32,7 +32,7 @@ pure-Python fallback — still nothing to pip-install.
 | `mesh_demo.py` | **P1** verification in four network namespaces (server/router + 3 hosts): auto addressing, mesh connectivity, on-demand punching, VIP reuse, roaming, wrong-key rejection |
 | `fake_demo.py` | Platform-abstraction regression (no root, no netns): `TunDeviceFake` + `FakeNet` drive two real mesh nodes — dual-stack packets, encryption, anti-spoof, command contracts |
 | `win_selftest.py` | Windows Wintun self-test: admin check, DLL symbols, adapter/session, `netsh` addressing, and ICMP echo round-trip through the TUN |
-| `changelog.txt` | Version history (v0.0.1 → v0.4.0) |
+| `changelog.txt` | Version history (v0.0.1 → v0.4.1) |
 
 ## Quick Start
 
@@ -49,6 +49,16 @@ python3 server.py --host 0.0.0.0 --port 9000 \
     --pool 25.60.0.0/24 --pool6 24fd:6402:8f0c::/64 --key my-secret
 python3 client.py --server <SERVER_IP>:9000 --name phone  --key my-secret
 python3 client.py --server <SERVER_IP>:9000 --name laptop --key my-secret
+```
+
+IPv6 signaling is supported since v0.4.1: run the server with `--host ::`
+(dual-stack) or a specific IPv6 address, and use bracketed IPv6 endpoints on
+nodes:
+
+```bash
+python3 server.py --host :: --port 9000 --key my-secret
+sudo python3 mesh.py --server '[2408:db8::1]:9000' --key my-secret
+python3 client.py --server '[2408:db8::1]:9000' --name phone --key my-secret
 ```
 
 Interactive commands (`punch` / `send` accept **either** the virtual IPv4 or

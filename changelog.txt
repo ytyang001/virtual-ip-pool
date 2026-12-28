@@ -1,6 +1,23 @@
 virtual-ip-pool 版本更新记录
 =============================
 
+v0.4.1  (2026-12-28)  IPv6 信令双栈支持
+----------------------------------------------------
+新增
+- protocol.py：addr_str / parse_addr 支持带方括号的 IPv6 端点
+  ([ipv6]:port)，新增 sock_addr 处理 IPv4-mapped 地址转换。
+- server.py：--host 支持 IPv6（如 --host :: 双栈监听），自动将
+  IPv4-mapped 来源地址规整为 IPv4，并回包到 v4/v6 各自正确的地址族。
+- mesh.py / client.py：按服务端地址自动选择 AF_INET / AF_INET6 socket，
+  本地端点收集支持 IPv6；IPv6 端点统一用 [ipv6]:port 表示。
+- tun.py：Linux 旁路路由根据对端地址族自动选择 ip route 或 ip -6 route。
+
+变更
+- 所有 IPv4 路径行为保持不变，四套回归（demo.py / tun_demo.py /
+  mesh_demo.py / fake_demo.py）全绿；已在真实 Debian IPv6 + Windows
+  Wintun ECS 上验证通过 IPv6 公网地址加入 mesh 并互 ping。
+
+
 v0.4.0  (2026-12-27)  Windows 支持：平台抽象 + Wintun 后端
 ----------------------------------------------------
 新增

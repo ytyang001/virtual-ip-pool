@@ -27,25 +27,30 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
-from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr)
+from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr,
+                      sock_addr)
 from crypto import Cipher, DEFAULT_KEY, backend_name
 
 
 def local_endpoints(port):
-    """尽力收集本机内网地址（供同一局域网内直连兜底）。"""
+    """尽力收集本机内网地址（v4/v6，供同一局域网内直连兜底）。"""
     eps = []
+    for fam, probe in ((socket.AF_INET, ("8.8.8.8", 80)),
+                       (socket.AF_INET6, ("2001:4860:4860::8888", 80))):
+        try:
+            s = socket.socket(fam, socket.SOCK_DGRAM)
+            s.connect(probe)                # 不实际发包，仅让内核选路由
+            eps.append(addr_str((s.getsockname()[0], port)))
+            s.close()
+        except OSError:
+            pass
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))          # 不实际发包，仅让内核选路由
-        eps.append(f"{s.getsockname()[0]}:{port}")
-        s.close()
-    except OSError:
-        pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        for info in socket.getaddrinfo(socket.gethostname(), None):
             ip = info[4][0]
-            ep = f"{ip}:{port}"
-            if not ip.startswith("127.") and ep not in eps:
+            if ip.startswith("127.") or ip == "::1" or "%" in ip:
+                continue
+            ep = addr_str((ip, port))
+            if ep not in eps:
                 eps.append(ep)
     except OSError:
         pass
@@ -64,8 +69,17 @@ class Node:
         self.network = None
         self.network6 = None
         self._aliases = {}                  # 虚拟IPv6 -> 虚拟IPv4（会话统一以 v4 为键）
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", bind_port))
+        ipv6 = ":" in self.server_addr[0]
+        self.sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET,
+                                  socket.SOCK_DGRAM)
+        if ipv6:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+            self.sock.bind(("::", bind_port))
+        else:
+            self.sock.bind(("0.0.0.0", bind_port))
         self.sock.settimeout(0.5)
         self.port = self.sock.getsockname()[1]
         self.sessions = {}                  # 对端虚拟IP -> 已打通的 (ip, port)
@@ -93,7 +107,7 @@ class Node:
         """统一出口：加密封包后发送（信令与 P2P 共用）。"""
         try:
             data = self.cipher.seal(msg)
-            self.sock.sendto(data, addr)
+            self.sock.sendto(data, sock_addr(self.sock, addr))
         except OSError:
             pass
 

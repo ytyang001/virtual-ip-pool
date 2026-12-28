@@ -47,7 +47,8 @@ class NetOps:
 
     def bypass_route(self, peer_ip):
         """记录对端真实 IP 的现有出口，返回 (dev, gateway) 或 None。"""
-        p = self.run(f"ip route get {peer_ip}", check=False, quiet=True)
+        ip = "ip -6" if ":" in peer_ip else "ip"
+        p = self.run(f"{ip} route get {peer_ip}", check=False, quiet=True)
         if p.returncode != 0:
             return None
         parts = p.stdout.split()
@@ -63,7 +64,9 @@ class NetOps:
         if not info:
             return
         dev, gw = info
-        cmd = f"ip route replace {peer_ip}/32"
+        ip = "ip -6" if ":" in peer_ip else "ip"
+        prefix = "/128" if ":" in peer_ip else "/32"
+        cmd = f"{ip} route replace {peer_ip}{prefix}"
         cmd += f" via {gw}" if gw else ""
         cmd += f" dev {dev}"
         self.run(cmd, check=False, quiet=True)

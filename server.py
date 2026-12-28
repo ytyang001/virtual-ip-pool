@@ -30,8 +30,16 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)   # 兼容 Windows 嵌入版 Python（不自动加脚本目录）
 
 from protocol import (DEFAULT_POOL, DEFAULT_POOL6, DEFAULT_PORT, LEASE_SECONDS,
-                      addr_str)
+                      addr_str, sock_addr)
 from crypto import Cipher, DEFAULT_KEY, backend_name
+
+
+def norm_addr(addr):
+    """把 IPv4-mapped IPv6 地址（::ffff:x.x.x.x）规整成 IPv4，保证 v4/v6 客户端互通。"""
+    host, port = addr[0], addr[1]
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    return (host, port)
 
 
 class AddressPool:
@@ -83,11 +91,22 @@ class Server:
         self.lease = lease
         self.verbose = verbose
         self.cipher = cipher or Cipher(DEFAULT_KEY, domain=0)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(bind)
+        host, port = bind
+        if host in ("0.0.0.0", "::", "") or ":" in host:
+            # IPv6 双栈监听：同时接受 IPv6 与 IPv4-mapped 的 IPv4 客户端
+            self.sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("::", port))
+        else:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind((host, port))
         self.sock.settimeout(0.5)
-        self.addr = self.sock.getsockname()
+        self.addr = norm_addr(self.sock.getsockname())
         self.clients = {}        # client_id -> dict(vip,vip6,name,public,locals,last_seen)
         self.lock = threading.Lock()
         self.running = False
@@ -101,7 +120,7 @@ class Server:
     def send(self, addr, msg):
         try:
             data = self.cipher.seal(msg)
-            self.sock.sendto(data, addr)
+            self.sock.sendto(data, sock_addr(self.sock, addr))
         except OSError:
             pass
 
@@ -127,6 +146,7 @@ class Server:
 
     # ---------- 信令处理 ----------
     def handle(self, m, addr):
+        addr = norm_addr(addr)
         t = m.get("type")
         req = m.get("req")
         cid = m.get("client_id")
@@ -259,7 +279,8 @@ class Server:
 
 def main():
     ap = argparse.ArgumentParser(description="虚拟地址池信令服务器（双栈）")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="0.0.0.0",
+                    help="监听地址；填 :: 可同时接受 IPv4 与 IPv6 客户端")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--pool", default=DEFAULT_POOL, help="虚拟 IPv4 网段")
     ap.add_argument("--pool6", default=DEFAULT_POOL6, help="虚拟 IPv6 网段")

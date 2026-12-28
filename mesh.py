@@ -36,7 +36,8 @@ if _HERE not in sys.path:
 
 import tun
 from crypto import Cipher, DEFAULT_KEY, backend_name
-from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr)
+from protocol import (DEFAULT_PORT, HEARTBEAT_INTERVAL, addr_str, parse_addr,
+                      sock_addr)
 from tunnel import DATA, KEEPALIVE, MAGIC, Tunnel
 
 MAX_READ = 65535
@@ -83,8 +84,17 @@ class MeshNode:
         self._registering = False
         self._last_public = None
 
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", listen_port))
+        ipv6 = ":" in self.server_addr[0]
+        self.sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET,
+                                  socket.SOCK_DGRAM)
+        if ipv6:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+            self.sock.bind(("::", listen_port))
+        else:
+            self.sock.bind(("0.0.0.0", listen_port))
         self.sock.setblocking(False)
         self.port = self.sock.getsockname()[1]
         self.tun = None              # TunDevice 实例，注册成功后创建
@@ -106,7 +116,7 @@ class MeshNode:
     def _sendto(self, msg, addr):
         try:
             data = self.cipher.seal(msg)
-            self.sock.sendto(data, addr)
+            self.sock.sendto(data, sock_addr(self.sock, addr))
         except OSError:
             pass
 
@@ -183,7 +193,7 @@ class MeshNode:
             bypass_ips = {self.server_addr[0]}
             for p in self.peers.values():
                 if p.get("public"):
-                    bypass_ips.add(p["public"].rsplit(":", 1)[0])
+                    bypass_ips.add(parse_addr(p["public"])[0])
             bypass = {ip: self.tun.bypass_route(ip) for ip in bypass_ips}
             self.dev = self.tun.open()
             self.tun.configure(addr4, addr6, self.mtu)
